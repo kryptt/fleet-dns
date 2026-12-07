@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,18 +11,20 @@ use tracing::{error, info, warn};
 
 use crate::ReconcileStats;
 use crate::apply::DebouncedApply;
-use crate::config::{Config, OrgBuild};
+use crate::config::{Config, OrgBuild, UnresolvedZones};
 use crate::crd::{CoreDnsPolicy, DhcpConfig, DhcpReservation, OidcApplication, Organization};
 use crate::error::Error;
 use crate::metrics::{Metrics, error_label, target_label};
 use crate::oidc_state::{OidcAppDesired, build_oidc_desired};
 use crate::state::{
-    DirectGrace, DnsState, build_desired_state, carry_forward_unresolved, diff,
+    DirectGrace, DnsEntry, DnsState, build_desired_state, carry_forward_unresolved, diff,
     merge_dhcp_reservations,
 };
 use crate::targets::cloudflare::CloudflareClient;
 use crate::targets::coredns;
-use crate::targets::opnsense::{DhcpHostEntry, OpnSenseClient, validate_ip_allocation};
+use crate::targets::opnsense::{
+    DhcpHostEntry, OpnSenseClient, router_orphans, validate_ip_allocation,
+};
 use crate::targets::zitadel::ZitadelClient;
 use crate::traefik::IngressRoute;
 
@@ -145,6 +147,126 @@ impl Reconciler {
                     .inc();
             }
         }
+    }
+
+    /// Count the records a target kept because their zone could not be resolved.
+    fn record_held(&self, target: &str, result: &Result<ReconcileStats, Error>) {
+        let held = result.as_ref().map_or(0, |stats| stats.held);
+        if held > 0 {
+            self.metrics
+                .records_carried_forward_total
+                .inc_by(u64::from(held));
+            warn!(
+                target,
+                records = held,
+                "kept published records of a zone this pass could not resolve"
+            );
+        }
+    }
+
+    /// Retain the published CoreDNS server block of every unresolved zone.
+    ///
+    /// `None` means the published ConfigMap could not be read: the caller then
+    /// leaves the ConfigMap alone rather than apply a render that drops a zone.
+    async fn hold_unresolved_blocks(
+        &self,
+        rendered: BTreeMap<String, String>,
+        unresolved: &UnresolvedZones,
+    ) -> Option<BTreeMap<String, String>> {
+        if unresolved.is_empty() {
+            return Some(rendered);
+        }
+
+        match coredns::published_configmap_data(&self.kube_client).await {
+            Ok(published) => {
+                let (data, held) =
+                    coredns::hold_unresolved_blocks(rendered, &published, unresolved);
+                if !held.is_empty() {
+                    error!(
+                        zones = ?held,
+                        "keeping the published CoreDNS server block of a zone this pass could not resolve"
+                    );
+                }
+                Some(data)
+            }
+            Err(e) => {
+                error!(
+                    error = %e,
+                    zones = ?unresolved.iter().collect::<Vec<_>>(),
+                    "cannot read the published coredns-custom ConfigMap; not overwriting it this pass"
+                );
+                None
+            }
+        }
+    }
+
+    /// Refuse the pass when the records it would delete *from the router*
+    /// exceed the blast-radius limits.
+    ///
+    /// The cache-derived guard in the pass cannot see this: `current_state` is
+    /// `DnsState::new()` on every process start, so a cold start reports zero
+    /// removals while the Unbound cleanup, which reads the router, deletes every
+    /// record whose zone failed to resolve (kryptt/fleet-dns#2). This decides
+    /// against the router, i.e. the same state the delete would remove, and
+    /// runs before any target is written.
+    async fn guard_router_deletions(
+        &self,
+        all_entries: &[DnsEntry],
+        unresolved: &UnresolvedZones,
+    ) -> Result<(), Error> {
+        let published = match self.opnsense.published_records().await {
+            Ok(published) => published,
+            Err(e) => {
+                // The Unbound target re-reads the same two endpoints and fails
+                // closed on its own, deleting nothing this pass.
+                warn!(
+                    error = %e,
+                    "cannot read the records the router publishes; deletions this pass are limited to the cached view"
+                );
+                return Ok(());
+            }
+        };
+
+        if published.is_empty() {
+            return Ok(());
+        }
+
+        let accounted: HashSet<String> = all_entries
+            .iter()
+            .filter(|entry| entry.managed)
+            .map(|entry| entry.hostname.clone())
+            .collect();
+
+        let orphans = router_orphans(&published, &accounted, unresolved);
+
+        if let Err(refused) = self
+            .config
+            .delete_guard
+            .check(orphans.len(), published.len())
+        {
+            self.metrics.mass_delete_refused_total.inc();
+            error!(
+                deletes = refused.deletes,
+                published = refused.published,
+                limit = %refused.limit,
+                sample = ?orphans.iter().take(5).collect::<Vec<_>>(),
+                "refusing reconciliation pass: it would delete that many records the router publishes; nothing was written"
+            );
+            return Err(Error::Policy(format!(
+                "{refused} (measured against the router); set ALLOW_MASS_DELETE=true to override"
+            )));
+        }
+
+        if !orphans.is_empty() {
+            info!(
+                deletes = orphans.len(),
+                published = published.len(),
+                hostnames = ?orphans,
+                "records the router publishes but this pass does not desire will be removed"
+            );
+        }
+
+        Ok(())
     }
 
     /// Execute a single reconciliation pass.
@@ -426,6 +548,10 @@ impl Reconciler {
         // 5. Diff against cached current state.
         let changes = diff(&desired, &current);
 
+        // Collect all desired entries as a flat vec for target reconcilers (and
+        // for the router-side deletion check below).
+        let all_entries: Vec<_> = desired.values().cloned().collect();
+
         // 5a. Blast-radius guard. One bad pass must never be able to empty a
         //     zone: refuse the whole pass (no target is written, the cached
         //     state is untouched) and say so at ERROR.
@@ -485,8 +611,11 @@ impl Reconciler {
             "state diff computed"
         );
 
-        // Collect all desired entries as a flat vec for target reconcilers.
-        let all_entries: Vec<_> = desired.values().cloned().collect();
+        // 5b. Nothing above can see the deletions a cold start would perform,
+        //     so the guard runs once more against the router, before any target
+        //     is written.
+        self.guard_router_deletions(&all_entries, unresolved)
+            .await?;
 
         // 6. Reconcile targets.
         //    NAT failure prevents Cloudflare, but Unbound and CoreDNS always run.
@@ -495,11 +624,12 @@ impl Reconciler {
         // -- NAT (external, managed-only entries with WAN expose) --
         let nat_result = self
             .opnsense
-            .reconcile_nat(&all_entries, self.config.dry_run)
+            .reconcile_nat(&all_entries, unresolved, self.config.dry_run)
             .await;
         if nat_result.is_err() {
             nat_ok = false;
         }
+        self.record_held("nat", &nat_result);
         self.record_target_result("nat", "opnsense_nat", &nat_result, true);
 
         // -- Unbound (internal, managed-only entries) --
@@ -507,35 +637,50 @@ impl Reconciler {
         // restarts the resolver) is coalesced by `run_unbound_apply_loop`.
         let unbound_result = self
             .opnsense
-            .reconcile_unbound(&all_entries, self.config.dry_run)
+            .reconcile_unbound(&all_entries, unresolved, self.config.dry_run)
             .await;
         let unbound_mutated = unbound_result
             .as_ref()
             .is_ok_and(|stats| stats.created > 0 || stats.updated > 0 || stats.deleted > 0);
+        self.record_held("unbound", &unbound_result);
         self.record_target_result("unbound", "opnsense_unbound", &unbound_result, false);
         if unbound_mutated && !self.config.dry_run {
             self.unbound_apply.touch();
         }
 
         // -- CoreDNS (internal, ALL entries unconditionally) --
+        // A zone this pass could not resolve renders no records; the block the
+        // cluster already runs for it is retained rather than dropped.
         let configmap_data = coredns::render_configmap_data(&all_entries, &policies, orgs);
-        if let Err(e) = coredns::apply_configmap(
-            self.kube_client.clone(),
-            configmap_data,
-            self.config.dry_run,
-        )
-        .await
+        if let Some(configmap_data) = self
+            .hold_unresolved_blocks(configmap_data, unresolved)
+            .await
         {
-            warn!(error = %e, "CoreDNS reconciliation failed");
+            if let Err(e) = coredns::apply_configmap(
+                self.kube_client.clone(),
+                configmap_data,
+                self.config.dry_run,
+            )
+            .await
+            {
+                warn!(error = %e, "CoreDNS reconciliation failed");
+                self.metrics
+                    .errors_total
+                    .get_or_create(&error_label("coredns"))
+                    .inc();
+            } else {
+                self.metrics
+                    .records_managed
+                    .get_or_create(&target_label("coredns"))
+                    .set(all_entries.len() as i64);
+            }
+        } else {
+            // The published ConfigMap could not be read, so the render cannot be
+            // proven not to drop an unresolved zone: leave it alone this pass.
             self.metrics
                 .errors_total
                 .get_or_create(&error_label("coredns"))
                 .inc();
-        } else {
-            self.metrics
-                .records_managed
-                .get_or_create(&target_label("coredns"))
-                .set(all_entries.len() as i64);
         }
 
         // -- Cloudflare (external, managed-only entries; skip if NAT failed) --

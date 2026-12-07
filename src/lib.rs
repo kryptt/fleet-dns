@@ -23,4 +23,8 @@ pub struct ReconcileStats {
     pub updated: u32,
     pub deleted: u32,
     pub skipped: u32,
+    /// Records kept because their zone could not be resolved this pass. A
+    /// target that would have deleted them reports them here instead, so the
+    /// reconciler can count them without a second pass over the data.
+    pub held: u32,
 }

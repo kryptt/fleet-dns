@@ -512,9 +512,28 @@ impl Reconciler {
         //     the pod's LAN address is the same on every session. Those records
         //     caused 18 of 27 Unbound restarts on 2026-12-07 by flapping in and
         //     out with their workload.
+        //
+        //     The candidate set is what the *router* publishes, not `current`:
+        //     the cache above is empty on every pod start and the deletion runs
+        //     in the targets against the router, so a cache-only view deleted
+        //     every sleeping workload's name on the first pass after a deploy.
+        let published_overrides = match self.opnsense.published_override_ips().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                // The Unbound target re-reads the same endpoint and fails
+                // closed on its own (it deletes nothing), so nothing expires
+                // here either — the grace window is simply not advanced.
+                warn!(
+                    error = %e,
+                    "cannot read the records the router publishes; -direct records are held on the cached view only this pass"
+                );
+                Vec::new()
+            }
+        };
         let direct = Self::lock_or_recover(&self.direct_grace).carry_forward(
             &mut desired,
             &current,
+            &published_overrides,
             Instant::now(),
             self.config.direct_record_grace,
         );

@@ -744,6 +744,29 @@ impl OpnSenseClient {
         })
     }
 
+    /// The IPs the router currently serves for the fleet-dns host overrides,
+    /// as `(fqdn, ip)`.
+    ///
+    /// [`crate::state::DirectGrace`] needs this, not the in-memory cache: the
+    /// cache is empty on every pod start, so a cache-only view of the published
+    /// records deletes a sleeping workload's `-direct` name on the first pass
+    /// after a deploy (the deletion itself runs against the router).
+    pub async fn published_override_ips(&self) -> Result<Vec<(String, IpAddr)>, Error> {
+        let rows = self.search_host_overrides().await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let ip: IpAddr = row.server.trim().parse().ok()?;
+                let fqdn = if row.domain.is_empty() || row.domain == "null" {
+                    row.hostname.clone()
+                } else {
+                    format!("{}.{}", row.hostname, row.domain)
+                };
+                (!fqdn.is_empty()).then_some((fqdn, ip))
+            })
+            .collect())
+    }
+
     /// Create a new host override.
     pub async fn add_host_override(
         &self,

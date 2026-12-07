@@ -7,6 +7,7 @@ use kube::api::{ObjectMeta, Patch, PatchParams};
 use kube::{Api, Client};
 use tracing::{debug, info};
 
+use crate::config::UnresolvedZones;
 use crate::crd::CoreDnsPolicy;
 use crate::error::Error;
 use crate::state::DnsEntry;
@@ -167,6 +168,57 @@ fn render_hosts_block(entries: &[DnsEntry]) -> String {
         let _ = writeln!(out);
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed block retention
+// ---------------------------------------------------------------------------
+
+/// The data the `coredns-custom` ConfigMap carries right now.
+///
+/// Read only when a zone could not be resolved this pass: the ConfigMap the
+/// cluster is running is the source of truth for those zones' server blocks,
+/// exactly as the router is for Unbound's records.
+pub async fn published_configmap_data(client: &Client) -> Result<BTreeMap<String, String>, Error> {
+    let api: Api<ConfigMap> = Api::namespaced(client.clone(), CONFIGMAP_NAMESPACE);
+    match api.get_opt(CONFIGMAP_NAME).await? {
+        Some(cm) => Ok(cm.data.unwrap_or_default()),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// Keep the published server block of every zone this pass could not resolve.
+///
+/// A zone whose organization is missing from the registry contributes no
+/// entries, so [`render_configmap_data`] omits its `{zone}.server` key — and
+/// because the apply replaces the ConfigMap, that zone silently stops resolving
+/// in-cluster while its records are still published. Holding the block the
+/// cluster already has makes the pass a no-op for that zone.
+///
+/// Returns the data to apply plus the zones whose block was held.
+#[must_use]
+pub fn hold_unresolved_blocks(
+    rendered: BTreeMap<String, String>,
+    published: &BTreeMap<String, String>,
+    unresolved: &UnresolvedZones,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut data = rendered;
+    let mut held = Vec::new();
+
+    for zone in unresolved.iter() {
+        let key = server_key(zone);
+        if data.contains_key(&key) {
+            // The pass still produced this zone: nothing to retain.
+            continue;
+        }
+        if let Some(published_block) = published.get(&key) {
+            data.insert(key, published_block.clone());
+            held.push(zone.to_owned());
+        }
+    }
+
+    held.sort();
+    (data, held)
 }
 
 /// Apply the rendered ConfigMap to the cluster via server-side apply.
@@ -566,6 +618,79 @@ hr-home.xyz:53 {
         assert_eq!(
             data.get("orphan.override").map(String::as_str),
             Some(content)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Fail-closed: an unresolved zone keeps the block the cluster runs.
+    // -----------------------------------------------------------------------
+
+    /// A zone this pass could not resolve renders no records, so its server
+    /// block would leave the ConfigMap on the next apply. The block the cluster
+    /// already runs for it must survive — kryptt/fleet-dns#2.
+    #[test]
+    fn an_unresolved_zone_keeps_its_published_server_block() {
+        // Multi-org deployment with only the default organization resolved:
+        // the registry a pass gets when `list_orgs()` fails.
+        let orgs = test_orgs();
+        let entries = vec![org_entry("plex.hr-home.xyz", "10.43.0.100", "hr-home")];
+
+        let published_block = "\
+quota.fitness:53 {
+  errors
+  hosts {
+    10.43.0.100 sso.quota.fitness
+    fallthrough
+  }
+  forward . /etc/resolv.conf
+  cache 30
+}";
+        let published = BTreeMap::from([(
+            "quota-fitness.server".to_owned(),
+            published_block.to_owned(),
+        )]);
+
+        let rendered = render_configmap_data(&entries, &[], &orgs);
+        assert!(
+            !rendered.contains_key("quota-fitness.server"),
+            "an unresolved zone renders no server block of its own"
+        );
+
+        let mut unresolved = UnresolvedZones::default();
+        unresolved.insert("quota.fitness");
+
+        let (data, held) = hold_unresolved_blocks(rendered, &published, &unresolved);
+
+        assert_eq!(held, vec!["quota.fitness"]);
+        assert_eq!(
+            data.get("quota-fitness.server").map(String::as_str),
+            Some(published_block),
+            "the published block must survive a pass that could not resolve the zone"
+        );
+        assert!(
+            data["hr-home-xyz.server"].contains("plex.hr-home.xyz"),
+            "the resolved zone is still reconciled"
+        );
+    }
+
+    /// Nothing is held when every zone resolved, so a normal apply is untouched.
+    #[test]
+    fn a_resolved_pass_applies_the_render_unchanged() {
+        let entries = vec![org_entry("plex.hr-home.xyz", "10.43.0.100", "hr-home")];
+        let published = BTreeMap::from([(
+            "quota-fitness.server".to_owned(),
+            "quota.fitness:53 {\n  errors\n}".to_owned(),
+        )]);
+
+        let rendered = render_configmap_data(&entries, &[], &test_orgs());
+        let (data, held) =
+            hold_unresolved_blocks(rendered.clone(), &published, &UnresolvedZones::default());
+
+        assert!(held.is_empty());
+        assert_eq!(data, rendered);
+        assert!(
+            !data.contains_key("quota-fitness.server"),
+            "a zone nobody declares is not resurrected from the ConfigMap"
         );
     }
 }

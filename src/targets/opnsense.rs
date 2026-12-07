@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::ReconcileStats;
+use crate::config::UnresolvedZones;
 use crate::crd::DhcpConfigSpec;
 use crate::error::Error;
 use crate::state::{DnsEntry, Protocol, WanExpose};
@@ -103,6 +104,17 @@ fn nat_marker(hostname: &str, port: u16, protocol: &Protocol) -> String {
         Protocol::Udp => "udp",
     };
     format!("{MARKER_PREFIX}{hostname}:{port}/{proto}]")
+}
+
+/// The hostname inside a `[fleet-dns:{hostname}:{port}/{proto}]` marker payload.
+///
+/// Used to hold a rule whose zone could not be resolved this pass: the payload
+/// carries `hostname:port/proto`, so the hostname is everything before the last
+/// colon.
+fn nat_marker_hostname(payload: &str) -> &str {
+    payload
+        .rsplit_once(':')
+        .map_or(payload, |(hostname, _)| hostname)
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +500,136 @@ struct InterfaceOverview {
 }
 
 // ---------------------------------------------------------------------------
+// Deletion policy
+// ---------------------------------------------------------------------------
+
+/// The fleet-dns records the router publishes right now.
+///
+/// This is the only source of truth for a deletion decision. The in-memory
+/// state cache is empty on every process start ([`crate::reconciler`] builds it
+/// with `DnsState::new()`), so a diff against the cache cannot see what a cold
+/// start would delete — but the router cleanup path can.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PublishedRecords {
+    /// Hostnames of live fleet-dns host overrides (A records).
+    pub overrides: Vec<String>,
+    /// Hostnames of live fleet-dns host aliases.
+    pub aliases: Vec<String>,
+}
+
+impl PublishedRecords {
+    /// Total published records — the denominator of the blast-radius ratio.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.overrides.len() + self.aliases.len()
+    }
+
+    /// True when fleet-dns publishes nothing at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every published hostname, overrides first.
+    pub fn hostnames(&self) -> impl Iterator<Item = &str> {
+        self.overrides
+            .iter()
+            .chain(self.aliases.iter())
+            .map(String::as_str)
+    }
+}
+
+/// Records the router publishes that this pass no longer desires.
+///
+/// `accounted` is every managed hostname in the desired state. A hostname in a
+/// zone that could not be resolved this pass is not an orphan: it is
+/// quarantined (see [`crate::config::UnresolvedZones`]) and its records are
+/// never deleted, so it is excluded here too — the guard must not refuse a
+/// pass for deletions the pass will not perform.
+#[must_use]
+pub fn router_orphans(
+    published: &PublishedRecords,
+    accounted: &HashSet<String>,
+    unresolved: &UnresolvedZones,
+) -> Vec<String> {
+    let mut orphans: Vec<String> = published
+        .hostnames()
+        .filter(|hostname| !accounted.contains(*hostname))
+        .filter(|hostname| !unresolved.contains_hostname(hostname))
+        .map(str::to_owned)
+        .collect();
+    orphans.sort();
+    orphans.dedup();
+    orphans
+}
+
+/// What the Unbound target may delete this pass, decided from the router's live
+/// state rather than the (possibly cold) in-memory cache.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UnboundDeletions {
+    /// `(uuid, hostname)` of orphaned host overrides.
+    pub overrides: Vec<(String, String)>,
+    /// `(uuid, hostname)` of orphaned host aliases.
+    pub aliases: Vec<(String, String)>,
+    /// Orphaned hostnames that sit in a zone this pass could not resolve.
+    pub held: Vec<String>,
+}
+
+/// Plan the Unbound deletions for this pass.
+///
+/// `accounted_overrides` / `accounted_aliases` are the marker payloads the
+/// desired state claims. Everything else carrying a fleet-dns marker is an
+/// orphan — computed against `overrides`/`aliases`, i.e. the router, never
+/// against the cache.
+///
+/// **Fails closed:** an orphan whose zone could not be resolved this pass is
+/// reported in [`UnboundDeletions::held`] and never deleted. The source of
+/// truth is the router (`overrides`/`aliases`), not the state cache — on a cold
+/// start the cache holds nothing, so a cache-derived plan deletes the whole
+/// unresolved zone (kryptt/fleet-dns#2).
+#[must_use]
+pub fn plan_unbound_deletions(
+    overrides: &[UnboundHostOverride],
+    aliases: &[UnboundHostAlias],
+    accounted_overrides: &HashSet<String>,
+    accounted_aliases: &HashSet<String>,
+    unresolved: &UnresolvedZones,
+) -> UnboundDeletions {
+    let mut plan = UnboundDeletions::default();
+
+    for live in overrides {
+        let Some(payload) = extract_marker_payload(&live.description) else {
+            continue;
+        };
+        if accounted_overrides.contains(payload) {
+            continue;
+        }
+        if unresolved.contains_hostname(payload) {
+            plan.held.push(payload.to_owned());
+            continue;
+        }
+        plan.overrides.push((live.uuid.clone(), payload.to_owned()));
+    }
+
+    for live in aliases {
+        let Some(payload) = extract_marker_payload(&live.description) else {
+            continue;
+        };
+        if accounted_aliases.contains(payload) {
+            continue;
+        }
+        if unresolved.contains_hostname(payload) {
+            plan.held.push(payload.to_owned());
+            continue;
+        }
+        plan.aliases.push((live.uuid.clone(), payload.to_owned()));
+    }
+
+    plan.held.sort();
+    plan
+}
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -579,6 +721,27 @@ impl OpnSenseClient {
             )
             .await?;
         Ok(parsed.rows)
+    }
+
+    /// The fleet-dns records the router publishes right now.
+    ///
+    /// Read for the deletion decision: what is live in Unbound, not what the
+    /// in-memory cache remembers. Both searches filter on the fleet-dns marker,
+    /// so unrelated overrides an operator added by hand are never returned.
+    pub async fn published_records(&self) -> Result<PublishedRecords, Error> {
+        let overrides = self.search_host_overrides().await?;
+        let aliases = self.search_host_aliases().await?;
+
+        Ok(PublishedRecords {
+            overrides: overrides
+                .iter()
+                .filter_map(|o| extract_marker_payload(&o.description).map(str::to_owned))
+                .collect(),
+            aliases: aliases
+                .iter()
+                .filter_map(|a| extract_marker_payload(&a.description).map(str::to_owned))
+                .collect(),
+        })
     }
 
     /// Create a new host override.
@@ -738,10 +901,14 @@ impl OpnSenseClient {
     /// - **Phase 2 (aliases):** entries where `unbound_alias_target` is `Some`
     ///   become host aliases linked to the anchor override from Phase 1.
     ///
-    /// Orphaned overrides and aliases managed by fleet-dns are deleted.
+    /// Orphaned overrides and aliases managed by fleet-dns are deleted, except
+    /// those in a zone this pass could not resolve (`unresolved`): a zone whose
+    /// organization is missing from the registry keeps every record it has,
+    /// whatever the (possibly cold) state cache says.
     pub async fn reconcile_unbound(
         &self,
         entries: &[DnsEntry],
+        unresolved: &UnresolvedZones,
         dry_run: bool,
     ) -> Result<ReconcileStats, Error> {
         let existing_overrides = self.search_host_overrides().await?;
@@ -916,61 +1083,51 @@ impl OpnSenseClient {
             }
         }
 
-        // -- Cleanup: delete orphaned overrides --
-        // Overrides that fleet-dns manages but are no longer desired as A records,
-        // AND are not targets of aliases (i.e., they've been migrated to aliases).
-        for override_entry in &existing_overrides {
-            let payload = match extract_marker_payload(&override_entry.description) {
-                Some(p) => p,
-                None => continue,
-            };
+        // -- Cleanup: delete orphaned overrides and aliases --
+        // Computed against the router's live state (the searches above), not
+        // against the reconciler's cache: on a cold start the cache is empty
+        // and would report no deletions at all.
+        let deletions = plan_unbound_deletions(
+            &existing_overrides,
+            &existing_aliases,
+            &accounted_overrides,
+            &accounted_aliases,
+            unresolved,
+        );
 
-            if !accounted_overrides.contains(payload) {
-                // Only delete if this hostname isn't now an alias entry either
-                // (it's a stale A record being replaced by an alias, which will
-                // be created above; the old A record must go).
-                if dry_run {
-                    info!(
-                        hostname = payload,
-                        uuid = %override_entry.uuid,
-                        "[dry-run] would delete orphaned Unbound host override"
-                    );
-                } else {
-                    self.del_host_override(&override_entry.uuid).await?;
-                    info!(
-                        hostname = payload,
-                        uuid = %override_entry.uuid,
-                        "deleted orphaned Unbound host override"
-                    );
-                }
-                stats.deleted += 1;
-            }
+        if !deletions.held.is_empty() {
+            warn!(
+                held = ?deletions.held,
+                zones = ?unresolved.iter().collect::<Vec<_>>(),
+                "keeping overrides of a zone that could not be resolved; nothing in it is deleted"
+            );
+            stats.held = deletions.held.len() as u32;
         }
 
-        // -- Cleanup: delete orphaned aliases --
-        for alias_entry in &existing_aliases {
-            let payload = match extract_marker_payload(&alias_entry.description) {
-                Some(p) => p,
-                None => continue,
-            };
-
-            if !accounted_aliases.contains(payload) {
-                if dry_run {
-                    info!(
-                        hostname = payload,
-                        uuid = %alias_entry.uuid,
-                        "[dry-run] would delete orphaned Unbound host alias"
-                    );
-                } else {
-                    self.del_host_alias(&alias_entry.uuid).await?;
-                    info!(
-                        hostname = payload,
-                        uuid = %alias_entry.uuid,
-                        "deleted orphaned Unbound host alias"
-                    );
-                }
-                stats.deleted += 1;
+        for (uuid, hostname) in &deletions.overrides {
+            if dry_run {
+                info!(
+                    hostname,
+                    uuid, "[dry-run] would delete orphaned Unbound host override"
+                );
+            } else {
+                self.del_host_override(uuid).await?;
+                info!(hostname, uuid, "deleted orphaned Unbound host override");
             }
+            stats.deleted += 1;
+        }
+
+        for (uuid, hostname) in &deletions.aliases {
+            if dry_run {
+                info!(
+                    hostname,
+                    uuid, "[dry-run] would delete orphaned Unbound host alias"
+                );
+            } else {
+                self.del_host_alias(uuid).await?;
+                info!(hostname, uuid, "deleted orphaned Unbound host alias");
+            }
+            stats.deleted += 1;
         }
 
         // Activation is the caller's job: `reconfigure` restarts the resolver
@@ -1536,6 +1693,7 @@ impl OpnSenseClient {
     pub async fn reconcile_nat(
         &self,
         entries: &[DnsEntry],
+        unresolved: &UnresolvedZones,
         dry_run: bool,
     ) -> Result<ReconcileStats, Error> {
         let existing_dnat = self.search_dnat_rules().await?;
@@ -1666,6 +1824,16 @@ impl OpnSenseClient {
         // Delete orphaned DNAT rules.
         for rule in &existing_dnat {
             if is_fleet_dns_managed(&rule.descr) && !desired_markers.contains(&rule.descr) {
+                if let Some(payload) = extract_marker_payload(&rule.descr)
+                    && unresolved.contains_hostname(nat_marker_hostname(payload))
+                {
+                    warn!(
+                        description = %rule.descr,
+                        "keeping a rule of a zone that could not be resolved; nothing in it is deleted"
+                    );
+                    stats.held += 1;
+                    continue;
+                }
                 if dry_run {
                     info!(
                         description = %rule.descr,
@@ -1689,6 +1857,16 @@ impl OpnSenseClient {
             if is_fleet_dns_managed(&rule.description)
                 && !desired_markers.contains(&rule.description)
             {
+                if let Some(payload) = extract_marker_payload(&rule.description)
+                    && unresolved.contains_hostname(nat_marker_hostname(payload))
+                {
+                    warn!(
+                        description = %rule.description,
+                        "keeping a rule of a zone that could not be resolved; nothing in it is deleted"
+                    );
+                    stats.held += 1;
+                    continue;
+                }
                 if dry_run {
                     info!(
                         description = %rule.description,
@@ -2086,5 +2264,163 @@ mod tests {
     fn validate_ip_allocation_empty_inputs() {
         let conflicts = validate_ip_allocation(&[], &[], "192.168.2.80", "192.168.2.245");
         assert!(conflicts.is_empty(), "expected no conflicts: {conflicts:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Deletion policy: the router, not the cache, decides what may be deleted.
+    // -----------------------------------------------------------------------
+
+    fn override_row(uuid: &str, hostname: &str) -> UnboundHostOverride {
+        UnboundHostOverride {
+            uuid: uuid.to_owned(),
+            hostname: split_hostname(hostname).0.to_owned(),
+            domain: split_hostname(hostname).1.to_owned(),
+            server: "10.43.0.100".to_owned(),
+            description: unbound_marker(hostname),
+            enabled: "1".to_owned(),
+        }
+    }
+
+    fn alias_row(uuid: &str, hostname: &str) -> UnboundHostAlias {
+        UnboundHostAlias {
+            uuid: uuid.to_owned(),
+            hostname: split_hostname(hostname).0.to_owned(),
+            domain: split_hostname(hostname).1.to_owned(),
+            description: unbound_marker(hostname),
+            enabled: "1".to_owned(),
+        }
+    }
+
+    /// A cold start (empty state cache) must not delete anything in a zone this
+    /// pass could not resolve — kryptt/fleet-dns#2.
+    ///
+    /// 0.12.0 carried a quarantined zone's records forward *from the in-memory
+    /// cache*, which is `DnsState::new()` on every process start. With nothing
+    /// to carry, the whole zone left the desired state and the router cleanup
+    /// deleted every override in it, while `fleet_dns_mass_delete_refused_total`
+    /// stayed 0.
+    #[test]
+    fn cold_start_deletes_nothing_from_an_unresolved_zone() {
+        let mut unresolved = UnresolvedZones::default();
+        unresolved.insert("quota.fitness");
+
+        // What the router publishes: four records in the unresolved zone plus
+        // one the pass still desires.
+        let overrides = vec![
+            override_row("u1", "sso.quota.fitness"),
+            override_row("u2", "ha.quota.fitness"),
+            override_row("u3", "app.quota.fitness"),
+            override_row("u4", "ha.hr-home.xyz"),
+        ];
+        let aliases = vec![alias_row("a1", "agent.quota.fitness")];
+
+        // Cold start: only the resolved zone reached the desired state.
+        let accounted = HashSet::from(["ha.hr-home.xyz".to_owned()]);
+
+        let plan = plan_unbound_deletions(
+            &overrides,
+            &aliases,
+            &accounted,
+            &HashSet::new(),
+            &unresolved,
+        );
+
+        assert_eq!(
+            plan.held,
+            vec![
+                "agent.quota.fitness",
+                "app.quota.fitness",
+                "ha.quota.fitness",
+                "sso.quota.fitness",
+            ],
+            "every orphan in the unresolved zone must be reported as held"
+        );
+        assert!(
+            plan.overrides.is_empty(),
+            "a cold start would delete these overrides from an unresolved zone: {:?}",
+            plan.overrides
+        );
+        assert!(
+            plan.aliases.is_empty(),
+            "a cold start would delete these aliases from an unresolved zone: {:?}",
+            plan.aliases
+        );
+    }
+
+    /// The guard must measure deletions against the router: the cache-derived
+    /// diff is empty on a cold start, so it can never refuse a cold-start wipe.
+    #[test]
+    fn deletions_are_counted_against_the_router_not_the_cache() {
+        let guard = crate::config::DeleteGuard::default();
+
+        // Cold start: the pass's diff against an empty cache removes nothing,
+        // so the guard's inputs are (0 deletions, 0 published) and it allows
+        // the pass — the hole in 0.12.0.
+        assert!(
+            guard.check(0, 0).is_ok(),
+            "the cache-derived guard cannot see a cold-start wipe"
+        );
+
+        // The same pass read against the router: 60 published records, 38 of
+        // them still desired. 22 deletions is the 09:37Z blast radius.
+        let published = PublishedRecords {
+            overrides: (0..60).map(|n| format!("host{n}.quota.fitness")).collect(),
+            aliases: Vec::new(),
+        };
+        let accounted: HashSet<String> =
+            (0..38).map(|n| format!("host{n}.quota.fitness")).collect();
+
+        let orphans = router_orphans(&published, &accounted, &UnresolvedZones::default());
+        assert_eq!(orphans.len(), 22);
+        assert!(
+            guard.check(orphans.len(), published.len()).is_err(),
+            "a 22-of-60 cold-start wipe must be refused"
+        );
+
+        // ...unless the zone is the one that could not be resolved, in which
+        // case nothing is deleted at all and there is nothing to refuse.
+        let mut unresolved = UnresolvedZones::default();
+        unresolved.insert("quota.fitness");
+        assert!(
+            router_orphans(&published, &accounted, &unresolved).is_empty(),
+            "a quarantined zone contributes no deletions"
+        );
+    }
+
+    /// The quarantine is scoped to the unresolved zone: another zone's orphans
+    /// are still deleted.
+    #[test]
+    fn an_orphan_outside_the_unresolved_zone_is_still_deleted() {
+        let mut unresolved = UnresolvedZones::default();
+        unresolved.insert("quota.fitness");
+
+        let overrides = vec![
+            override_row("u1", "app.quota.fitness"),
+            override_row("u2", "gone.hr-home.xyz"),
+        ];
+
+        let plan = plan_unbound_deletions(
+            &overrides,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &unresolved,
+        );
+
+        assert_eq!(
+            plan.overrides,
+            vec![("u2".to_owned(), "gone.hr-home.xyz".to_owned())]
+        );
+        assert_eq!(plan.held, vec!["app.quota.fitness"]);
+    }
+
+    #[test]
+    fn nat_marker_hostname_strips_the_port_and_protocol() {
+        assert_eq!(
+            nat_marker_hostname("plex.hr-home.xyz:443/tcp"),
+            "plex.hr-home.xyz"
+        );
+        // A payload without a port is returned unchanged rather than truncated.
+        assert_eq!(nat_marker_hostname("plex.hr-home.xyz"), "plex.hr-home.xyz");
     }
 }

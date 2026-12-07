@@ -555,11 +555,30 @@ pub fn carry_forward_unresolved(
     carried
 }
 
+/// Parent hostname of a derived `-direct` record, i.e. the IngressRoute
+/// hostname the LAN convenience name was built from.
+///
+/// `ipfs-relay-direct.hr-home.xyz` → `ipfs-relay.hr-home.xyz`. Returns `None`
+/// for a hostname that carries no `-direct` label, so a malformed name can
+/// never make [`DirectGrace`] hold a record whose owner cannot be identified.
+#[must_use]
+fn direct_parent(hostname: &str) -> Option<String> {
+    let (first, rest) = hostname.split_once('.')?;
+    let base = first.strip_suffix("-direct")?;
+    Some(format!("{base}.{rest}"))
+}
+
 /// Outcome of [`DirectGrace::carry_forward`], for logging.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DirectCarry {
-    /// `-direct` records kept alive despite a missing macvlan IP.
+    /// `-direct` records kept alive this pass.
     pub carried: Vec<String>,
+    /// Subset of `carried` held because their owning route is still declared:
+    /// the workload is asleep (scale-to-zero), not gone.
+    pub held: Vec<String>,
+    /// Records whose hold started this pass, so a steady state logs once
+    /// instead of every pass.
+    pub newly_held: Vec<String>,
     /// `-direct` records whose grace expired; they will be deleted.
     pub expired: Vec<String>,
 }
@@ -568,13 +587,21 @@ pub struct DirectCarry {
 ///
 /// `build_desired_state` emits a `{name}-direct.{zone}` A record only while the
 /// backing pod's macvlan IP is discoverable *and* differs from the Traefik IP.
-/// Two thirds of the 2026-12-07 Unbound restarts (18 of 27) were those records
-/// appearing and disappearing every 10–25 minutes with no pod restart, i.e. the
-/// discovery of the annotation — not the pod — was unstable.
 ///
-/// Losing a discovered IP for one pass is not evidence that the record should
-/// disappear, so it is carried forward unchanged for up to `max_age`; only a
-/// genuinely gone pod eventually loses its convenience name.
+/// Most disappearances are not failures at all. Sablier scales whole workloads
+/// to zero between sessions (the `sablier` middleware on the IngressRoute), so
+/// for `ipfs` (15 min sessions) and `unifi` (30 min) the pod genuinely does not
+/// exist for most of the day and its `-direct` record followed it in and out —
+/// 18 of the 27 Unbound restarts on 2026-12-07 were exactly that. The pod's
+/// macvlan address is the same on every session (192.168.2.59 and 192.168.2.6
+/// across every recorded incarnation), so a `-direct` record whose **owning
+/// route is still declared** is held for as long as that route exists: asleep
+/// is not gone.
+///
+/// A record is only dropped when its owning route disappeared from the desired
+/// state too (IngressRoute deleted, or the zone failed to resolve), which
+/// starts the `max_age` clock — a route removal is an operator action, and a
+/// short grace is enough to ride out a transient one.
 #[derive(Debug, Default)]
 pub struct DirectGrace {
     /// First pass, per hostname, at which discovery stopped producing it.
@@ -606,8 +633,23 @@ impl DirectGrace {
                 continue;
             }
 
+            let first_missing = !self.missing_since.contains_key(hostname);
             let since = *self.missing_since.entry(hostname.clone()).or_insert(now);
-            if now.saturating_duration_since(since) <= max_age {
+
+            // The record's owner is the IngressRoute hostname it derives from.
+            // While that hostname is still declared, the name is asleep, not
+            // gone: hold it with its last known macvlan IP, with no expiry.
+            let owner_alive =
+                direct_parent(hostname).is_some_and(|parent| desired.contains_key(&parent));
+
+            if owner_alive {
+                desired.insert(hostname.clone(), entry.clone());
+                outcome.carried.push(hostname.clone());
+                outcome.held.push(hostname.clone());
+                if first_missing {
+                    outcome.newly_held.push(hostname.clone());
+                }
+            } else if now.saturating_duration_since(since) <= max_age {
                 desired.insert(hostname.clone(), entry.clone());
                 outcome.carried.push(hostname.clone());
             } else {
@@ -616,6 +658,8 @@ impl DirectGrace {
         }
 
         outcome.carried.sort();
+        outcome.held.sort();
+        outcome.newly_held.sort();
         outcome.expired.sort();
         outcome
     }
@@ -2122,21 +2166,66 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
     }
 
     #[test]
-    fn a_direct_record_is_dropped_once_the_grace_window_closes() {
+    fn a_direct_record_is_held_while_its_workload_is_scaled_to_zero() {
         let (current, ir, svc) = macvlan_route_state(true);
+        let direct = "hass-direct.hr-home.xyz";
+
+        // Sablier scaled the deployment to 0: the pod is gone, but the route
+        // that owns the name is still declared, and the pod's macvlan address
+        // is the same one on every session.
+        let mut desired = desired_without_macvlan(&ir, &svc, &orgs());
+        assert!(!desired.contains_key(direct));
+        assert!(desired.contains_key("hass.hr-home.xyz"));
+
+        let now = Instant::now();
+        let mut grace = DirectGrace::default();
+
+        let outcome = grace.carry_forward(&mut desired, &current, now, Duration::from_secs(3600));
+        assert_eq!(outcome.carried, vec![direct.to_owned()]);
+        assert_eq!(outcome.held, vec![direct.to_owned()]);
+        assert_eq!(outcome.newly_held, vec![direct.to_owned()]);
+        assert!(outcome.expired.is_empty());
+
+        // Ten hours of sleep later it is still the same answer: no expiry while
+        // the route exists, and no diff for the target to act on.
+        for hours in [1, 5, 10] {
+            let mut later = desired_without_macvlan(&ir, &svc, &orgs());
+            let outcome = grace.carry_forward(
+                &mut later,
+                &current,
+                now + Duration::from_secs(hours * 3600),
+                Duration::from_secs(3600),
+            );
+            assert_eq!(outcome.carried, vec![direct.to_owned()]);
+            assert!(outcome.expired.is_empty());
+            assert!(
+                outcome.newly_held.is_empty(),
+                "a steady hold must not re-log as new"
+            );
+            assert!(
+                diff(&later, &current).remove.is_empty(),
+                "a sleeping workload must not delete its -direct record"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_record_goes_when_its_owning_route_is_deleted() {
+        let (current, _ir, _svc) = macvlan_route_state(true);
         let direct = "hass-direct.hr-home.xyz";
 
         let now = Instant::now();
         let mut grace = DirectGrace::default();
 
-        // First missing pass: carried, and the window starts.
-        let mut first = desired_without_macvlan(&ir, &svc, &orgs());
+        // The IngressRoute itself is gone, so nothing in desired names either
+        // the parent or the -direct record. The window opens...
+        let mut first = DnsState::default();
         let outcome = grace.carry_forward(&mut first, &current, now, Duration::from_secs(3600));
         assert_eq!(outcome.carried, vec![direct.to_owned()]);
+        assert!(outcome.held.is_empty(), "no owner, so this is plain grace");
 
-        // An hour later discovery still has nothing: the pod really is gone, so
-        // the convenience name goes too.
-        let mut later = desired_without_macvlan(&ir, &svc, &orgs());
+        // ...and closes, because a deleted route is an operator action.
+        let mut later = DnsState::default();
         let outcome = grace.carry_forward(
             &mut later,
             &current,
@@ -2146,7 +2235,20 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
         assert!(outcome.carried.is_empty());
         assert_eq!(outcome.expired, vec![direct.to_owned()]);
         assert!(!later.contains_key(direct));
-        assert!(diff(&later, &current).remove.contains(&direct.to_owned()));
+    }
+
+    #[test]
+    fn a_direct_record_knows_the_route_it_belongs_to() {
+        assert_eq!(
+            direct_parent("hass-direct.hr-home.xyz").as_deref(),
+            Some("hass.hr-home.xyz")
+        );
+        assert_eq!(
+            direct_parent("ipfs-relay-direct.hr-home.xyz").as_deref(),
+            Some("ipfs-relay.hr-home.xyz")
+        );
+        assert_eq!(direct_parent("hass.hr-home.xyz"), None);
+        assert_eq!(direct_parent("condirect.hr-home.xyz"), None);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use k8s_openapi::api::core::v1::{Pod, Service};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
 use kube::runtime::reflector::Store;
 use kube::{Api, Client};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::ReconcileStats;
 use crate::apply::DebouncedApply;
@@ -507,9 +507,11 @@ impl Reconciler {
         let all_reservations = merge_dhcp_reservations(&mut desired, &reservations, orgs);
         let dhcp_configs: Vec<_> = self.dhcp_config_store.state();
 
-        // 3c. Fail closed on unstable macvlan discovery: a `-direct` record
-        //     whose IP was not discovered this pass survives on grace instead
-        //     of flapping (it caused 18 of 27 Unbound restarts on 2026-12-07).
+        // 3c. A `-direct` record whose workload is asleep keeps its name: a
+        //     scale-to-zero backing pod (sablier) is not a lost macvlan IP, and
+        //     the pod's LAN address is the same on every session. Those records
+        //     caused 18 of 27 Unbound restarts on 2026-12-07 by flapping in and
+        //     out with their workload.
         let direct = Self::lock_or_recover(&self.direct_grace).carry_forward(
             &mut desired,
             &current,
@@ -520,13 +522,21 @@ impl Reconciler {
             self.metrics
                 .direct_records_carried_total
                 .inc_by(direct.carried.len() as u64);
+        }
+        if !direct.newly_held.is_empty() || !direct.expired.is_empty() {
             info!(
-                carried = direct.carried.len(),
+                held = direct.held.len(),
                 expired = direct.expired.len(),
-                grace_s = self.config.direct_record_grace.as_secs(),
-                carried_names = ?direct.carried,
+                newly_held = ?direct.newly_held,
                 expired_names = ?direct.expired,
-                "macvlan discovery did not produce these -direct records; keeping them until the grace window closes"
+                grace_s = self.config.direct_record_grace.as_secs(),
+                "macvlan IP not discoverable: -direct records whose route still exists are held (workload asleep); only records whose route is gone can expire"
+            );
+        } else if !direct.held.is_empty() {
+            debug!(
+                held = direct.held.len(),
+                held_names = ?direct.held,
+                "holding -direct records for sleeping workloads"
             );
         }
 

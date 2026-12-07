@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::{Pod, Service};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
@@ -10,17 +10,24 @@ use kube::{Api, Client};
 use tracing::{error, info, warn};
 
 use crate::ReconcileStats;
-use crate::config::Config;
+use crate::apply::DebouncedApply;
+use crate::config::{Config, OrgBuild};
 use crate::crd::{CoreDnsPolicy, DhcpConfig, DhcpReservation, OidcApplication, Organization};
 use crate::error::Error;
 use crate::metrics::{Metrics, error_label, target_label};
 use crate::oidc_state::{OidcAppDesired, build_oidc_desired};
-use crate::state::{DnsState, build_desired_state, diff, merge_dhcp_reservations};
+use crate::state::{
+    DirectGrace, DnsState, build_desired_state, carry_forward_unresolved, diff,
+    merge_dhcp_reservations,
+};
 use crate::targets::cloudflare::CloudflareClient;
 use crate::targets::coredns;
 use crate::targets::opnsense::{DhcpHostEntry, OpnSenseClient, validate_ip_allocation};
 use crate::targets::zitadel::ZitadelClient;
 use crate::traefik::IngressRoute;
+
+/// Backoff before retrying a failed Unbound reconfigure.
+const APPLY_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The main reconciliation orchestrator.
 ///
@@ -47,6 +54,13 @@ pub struct Reconciler {
     metrics: Metrics,
     current_state: Mutex<DnsState>,
     wan_ip: Mutex<Option<IpAddr>>,
+    /// Coalesced Unbound activation: record writes land immediately, but the
+    /// `reconfigure` that restarts the daemon waits for the stream to go quiet
+    /// (see [`DebouncedApply`] and [`Self::run_unbound_apply_loop`]).
+    unbound_apply: DebouncedApply,
+    /// Grace bookkeeping for `-direct` records whose macvlan IP vanished from
+    /// one pass (see [`DirectGrace`]).
+    direct_grace: Mutex<DirectGrace>,
 }
 
 impl Reconciler {
@@ -68,6 +82,7 @@ impl Reconciler {
         oidc_store: Option<Store<OidcApplication>>,
         org_store: Store<Organization>,
     ) -> Self {
+        let unbound_apply = DebouncedApply::new(config.unbound_apply_delay);
         Self {
             cloudflare,
             opnsense,
@@ -85,6 +100,8 @@ impl Reconciler {
             metrics,
             current_state: Mutex::new(DnsState::new()),
             wan_ip: Mutex::new(None),
+            unbound_apply,
+            direct_grace: Mutex::new(DirectGrace::default()),
         }
     }
 
@@ -170,12 +187,24 @@ impl Reconciler {
     ///
     /// Runs every pass rather than at startup, so adding an organization takes
     /// effect on the next reconcile instead of needing a restart.
-    async fn build_orgs(&self) -> crate::Orgs {
-        let mut orgs = self.config.orgs.clone();
+    ///
+    /// **Fails closed.** Any organization this pass cannot resolve — because
+    /// Zitadel could not be listed, because creation failed, or because the
+    /// resource names an organization that does not exist — has its zone
+    /// returned in [`OrgBuild::unresolved`]. The caller carries that zone's
+    /// published records forward instead of deleting them (see
+    /// [`carry_forward_unresolved`]): on 2026-12-07 a single failed
+    /// `list_orgs()` call removed 29 records from `quota.fitness` and
+    /// blackholed the zone for four minutes.
+    async fn build_orgs(&self) -> OrgBuild {
+        let mut build = OrgBuild {
+            orgs: self.config.orgs.clone(),
+            unresolved: crate::config::UnresolvedZones::default(),
+        };
         let declared = self.org_store.state();
 
         if declared.is_empty() {
-            return orgs;
+            return build;
         }
 
         let Some(zitadel) = &self.zitadel else {
@@ -183,18 +212,25 @@ impl Reconciler {
                 count = declared.len(),
                 "Organization resources declared but Zitadel is not configured; ignoring them"
             );
-            return orgs;
+            for decl in &declared {
+                build.unresolved.insert(&decl.spec.zone);
+            }
+            return build;
         };
 
         // One listing per pass, shared by every declared organization.
         let existing = match zitadel.list_orgs().await {
             Ok(existing) => existing,
             Err(e) => {
-                warn!(
+                error!(
                     error = %e,
-                    "could not list Zitadel organizations; continuing with the default organization only"
+                    organizations = declared.len(),
+                    "could not list Zitadel organizations; refusing to remove records from every declared zone this pass"
                 );
-                return orgs;
+                return OrgBuild::without_zitadel_listing(
+                    build.orgs,
+                    declared.iter().map(|decl| decl.spec.zone.clone()),
+                );
             }
         };
 
@@ -205,6 +241,7 @@ impl Reconciler {
             let org_name = decl.spec.org_name.as_deref().unwrap_or(res_name);
             if org_name.is_empty() {
                 warn!("Organization resource has no name; skipping");
+                build.unresolved.insert(&decl.spec.zone);
                 continue;
             }
 
@@ -218,6 +255,7 @@ impl Reconciler {
                         }
                         Err(e) => {
                             warn!(org = org_name, error = %e, "failed to create Zitadel organization; skipping");
+                            build.unresolved.insert(&decl.spec.zone);
                             continue;
                         }
                     }
@@ -232,8 +270,10 @@ impl Reconciler {
                 None => {
                     warn!(
                         org = org_name,
-                        "Zitadel organization does not exist and spec.create is false; skipping"
+                        zone = %decl.spec.zone,
+                        "Zitadel organization does not exist and spec.create is false; skipping and keeping its published records"
                     );
+                    build.unresolved.insert(&decl.spec.zone);
                     continue;
                 }
             };
@@ -298,30 +338,75 @@ impl Reconciler {
             resolved.push(org);
         }
 
-        orgs.extend(resolved);
-        orgs
+        build.orgs.extend(resolved);
+        build
     }
 
     async fn reconcile_inner(&self) -> Result<(), Error> {
-        // 0. Organization registry for this pass, from the CRDs.
-        let orgs = self.build_orgs().await;
+        // 0. Organization registry for this pass, from the CRDs. Zones it could
+        //    not resolve are quarantined: their records are never removed.
+        let build = self.build_orgs().await;
+        let orgs = &build.orgs;
+        let unresolved = &build.unresolved;
 
         // 1. Snapshot stores.
         let ingresses = self.ingress_store.state();
         let pods = self.pod_store.state();
         let services = self.service_store.state();
         let policies = self.policy_store.state();
+        // The previously reconciled state, cloned once: both the fail-closed
+        // carry-forwards below and the diff need it.
+        let current = self.lock_state().clone();
 
         // 2. Find Traefik pod IP.
         let traefik_ip = find_traefik_ip(&pods)?;
 
         // 3. Build desired state.
-        let mut desired = build_desired_state(&ingresses, &pods, &services, traefik_ip, &orgs);
+        let mut desired = build_desired_state(&ingresses, &pods, &services, traefik_ip, orgs);
+
+        // 3a. Fail closed on an incomplete organization registry: a zone whose
+        //     organization is missing this pass keeps its published records
+        //     instead of having them deleted as orphans.
+        let carried_zones = carry_forward_unresolved(&mut desired, &current, unresolved);
+        if carried_zones > 0 {
+            warn!(
+                records = carried_zones,
+                zones = unresolved.len(),
+                unresolved = ?unresolved.iter().collect::<Vec<_>>(),
+                "organization registry incomplete; keeping existing records for unresolved zones"
+            );
+            self.metrics
+                .records_carried_forward_total
+                .inc_by(carried_zones as u64);
+        }
 
         // 3b. Merge DHCP reservations into DNS state.
         let reservations: Vec<_> = self.reservation_store.state();
-        let all_reservations = merge_dhcp_reservations(&mut desired, &reservations, &orgs);
+        let all_reservations = merge_dhcp_reservations(&mut desired, &reservations, orgs);
         let dhcp_configs: Vec<_> = self.dhcp_config_store.state();
+
+        // 3c. Fail closed on unstable macvlan discovery: a `-direct` record
+        //     whose IP was not discovered this pass survives on grace instead
+        //     of flapping (it caused 18 of 27 Unbound restarts on 2026-12-07).
+        let direct = Self::lock_or_recover(&self.direct_grace).carry_forward(
+            &mut desired,
+            &current,
+            Instant::now(),
+            self.config.direct_record_grace,
+        );
+        if !direct.carried.is_empty() || !direct.expired.is_empty() {
+            self.metrics
+                .direct_records_carried_total
+                .inc_by(direct.carried.len() as u64);
+            info!(
+                carried = direct.carried.len(),
+                expired = direct.expired.len(),
+                grace_s = self.config.direct_record_grace.as_secs(),
+                carried_names = ?direct.carried,
+                expired_names = ?direct.expired,
+                "macvlan discovery did not produce these -direct records; keeping them until the grace window closes"
+            );
+        }
 
         // 4. Get current WAN IP from OPNsense.
         let wan_ip = self.opnsense.get_wan_ip(&self.config.wan_interface).await?;
@@ -339,8 +424,30 @@ impl Reconciler {
         }
 
         // 5. Diff against cached current state.
-        let current = self.lock_state().clone();
         let changes = diff(&desired, &current);
+
+        // 5a. Blast-radius guard. One bad pass must never be able to empty a
+        //     zone: refuse the whole pass (no target is written, the cached
+        //     state is untouched) and say so at ERROR.
+        if let Err(refused) = self
+            .config
+            .delete_guard
+            .check(changes.remove.len(), current.len())
+        {
+            self.metrics.mass_delete_refused_total.inc();
+            error!(
+                deletes = refused.deletes,
+                published = refused.published,
+                add = changes.add.len(),
+                update = changes.update.len(),
+                limit = %refused.limit,
+                sample = ?changes.remove.iter().take(5).collect::<Vec<_>>(),
+                "refusing reconciliation pass: deletion blast radius exceeded; nothing was written"
+            );
+            return Err(Error::Policy(format!(
+                "{refused}; set ALLOW_MASS_DELETE=true to override"
+            )));
+        }
 
         let has_changes =
             !changes.add.is_empty() || !changes.update.is_empty() || !changes.remove.is_empty();
@@ -360,7 +467,7 @@ impl Reconciler {
                 self.kube_client.clone(),
                 &oidc_desired,
                 zitadel_url,
-                &orgs,
+                orgs,
                 self.config.dry_run,
             )
             .await;
@@ -396,14 +503,22 @@ impl Reconciler {
         self.record_target_result("nat", "opnsense_nat", &nat_result, true);
 
         // -- Unbound (internal, managed-only entries) --
+        // Record writes are applied inline; activation (the `reconfigure` that
+        // restarts the resolver) is coalesced by `run_unbound_apply_loop`.
         let unbound_result = self
             .opnsense
             .reconcile_unbound(&all_entries, self.config.dry_run)
             .await;
+        let unbound_mutated = unbound_result
+            .as_ref()
+            .is_ok_and(|stats| stats.created > 0 || stats.updated > 0 || stats.deleted > 0);
         self.record_target_result("unbound", "opnsense_unbound", &unbound_result, false);
+        if unbound_mutated && !self.config.dry_run {
+            self.unbound_apply.touch();
+        }
 
         // -- CoreDNS (internal, ALL entries unconditionally) --
-        let configmap_data = coredns::render_configmap_data(&all_entries, &policies, &orgs);
+        let configmap_data = coredns::render_configmap_data(&all_entries, &policies, orgs);
         if let Err(e) = coredns::apply_configmap(
             self.kube_client.clone(),
             configmap_data,
@@ -528,6 +643,42 @@ impl Reconciler {
         *self.lock_state() = desired;
 
         Ok(())
+    }
+
+    /// Coalesced Unbound activation loop.
+    ///
+    /// Runs for the life of the process. Every pass that changed an Unbound
+    /// record calls [`DebouncedApply::touch`]; this waits for the change stream
+    /// to be quiet for `UNBOUND_APPLY_DELAY` (60 s by default) and then issues
+    /// one `reconfigure`. A burst of route changes therefore costs one daemon
+    /// restart instead of one per change — 27 restarts in 12 h on 2026-12-07
+    /// were the whole of the intraday DNS instability.
+    pub async fn run_unbound_apply_loop(self: Arc<Self>) {
+        loop {
+            let version = self.unbound_apply.wait_for_quiescence().await;
+
+            match self.opnsense.unbound_reconfigure().await {
+                Ok(()) => {
+                    self.unbound_apply.finish(version);
+                    self.metrics.unbound_reconfigures_total.inc();
+                    info!(
+                        quiet_window_s = self.unbound_apply.quiesce().as_secs(),
+                        "Unbound reconfigured"
+                    );
+                }
+                Err(e) => {
+                    // Stay pending: the next quiet window retries the apply, so
+                    // a transient OPNsense error delays activation instead of
+                    // losing it.
+                    warn!(error = %e, "Unbound reconfigure failed; will retry");
+                    self.metrics
+                        .errors_total
+                        .get_or_create(&error_label("opnsense_unbound_apply"))
+                        .inc();
+                    tokio::time::sleep(APPLY_RETRY_BACKOFF).await;
+                }
+            }
+        }
     }
 }
 

@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::{Pod, Service};
 use tracing::{info, warn};
 
+use crate::config::UnresolvedZones;
 use crate::crd::DhcpReservation;
 use crate::discovery::parse_multus_ip;
 use crate::traefik::{IngressRoute, extract_hostnames};
@@ -510,6 +511,114 @@ pub fn diff(desired: &DnsState, current: &DnsState) -> DnsChanges {
     changes.remove.sort();
 
     changes
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed carry-forward
+// ---------------------------------------------------------------------------
+
+/// Suffix marking a [`DnsEntry`] as a derived `-direct` macvlan record
+/// (see [`build_desired_state`]).
+const DIRECT_SOURCE_SUFFIX: &str = "/direct";
+
+/// True when this entry is a `-direct` macvlan override: a LAN convenience
+/// name that exists only while the backing pod's macvlan IP is discoverable.
+#[must_use]
+pub fn is_direct_entry(entry: &DnsEntry) -> bool {
+    entry.source.ends_with(DIRECT_SOURCE_SUFFIX)
+}
+
+/// Keep every published record whose zone's organization could not be resolved
+/// in this pass.
+///
+/// A hostname in a zone with no resolvable organization never reaches
+/// `desired`, so [`diff`] reports it as an orphan and the targets delete it.
+/// That is how one failed `list_orgs()` call deleted 29 records and blackholed
+/// `*.quota.fitness` on 2026-12-07. Carrying the existing entry forward makes
+/// the pass a no-op for that zone instead: a transient upstream error can no
+/// longer remove anything. Returns how many records were kept.
+pub fn carry_forward_unresolved(
+    desired: &mut DnsState,
+    current: &DnsState,
+    unresolved: &UnresolvedZones,
+) -> usize {
+    let mut carried = 0;
+
+    for (hostname, entry) in current {
+        if desired.contains_key(hostname) || !unresolved.contains_hostname(hostname) {
+            continue;
+        }
+        desired.insert(hostname.clone(), entry.clone());
+        carried += 1;
+    }
+
+    carried
+}
+
+/// Outcome of [`DirectGrace::carry_forward`], for logging.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DirectCarry {
+    /// `-direct` records kept alive despite a missing macvlan IP.
+    pub carried: Vec<String>,
+    /// `-direct` records whose grace expired; they will be deleted.
+    pub expired: Vec<String>,
+}
+
+/// Grace period for `-direct` records whose macvlan IP was not discovered.
+///
+/// `build_desired_state` emits a `{name}-direct.{zone}` A record only while the
+/// backing pod's macvlan IP is discoverable *and* differs from the Traefik IP.
+/// Two thirds of the 2026-12-07 Unbound restarts (18 of 27) were those records
+/// appearing and disappearing every 10–25 minutes with no pod restart, i.e. the
+/// discovery of the annotation — not the pod — was unstable.
+///
+/// Losing a discovered IP for one pass is not evidence that the record should
+/// disappear, so it is carried forward unchanged for up to `max_age`; only a
+/// genuinely gone pod eventually loses its convenience name.
+#[derive(Debug, Default)]
+pub struct DirectGrace {
+    /// First pass, per hostname, at which discovery stopped producing it.
+    missing_since: BTreeMap<String, Instant>,
+}
+
+impl DirectGrace {
+    /// Keep `-direct` records that discovery dropped in this pass.
+    ///
+    /// `now` is passed in rather than read from the clock so the grace window
+    /// is testable. Records present in `desired` again forget their history.
+    pub fn carry_forward(
+        &mut self,
+        desired: &mut DnsState,
+        current: &DnsState,
+        now: Instant,
+        max_age: Duration,
+    ) -> DirectCarry {
+        // Forget records discovery produced again, and records that no longer
+        // exist at all, so their next disappearance starts a fresh window.
+        self.missing_since.retain(|hostname, _| {
+            !desired.contains_key(hostname) && current.contains_key(hostname)
+        });
+
+        let mut outcome = DirectCarry::default();
+
+        for (hostname, entry) in current {
+            if desired.contains_key(hostname) || !is_direct_entry(entry) {
+                continue;
+            }
+
+            let since = *self.missing_since.entry(hostname.clone()).or_insert(now);
+            if now.saturating_duration_since(since) <= max_age {
+                desired.insert(hostname.clone(), entry.clone());
+                outcome.carried.push(hostname.clone());
+            } else {
+                outcome.expired.push(hostname.clone());
+            }
+        }
+
+        outcome.carried.sort();
+        outcome.expired.sort();
+        outcome
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1826,5 +1935,247 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
         orgs.extend([Org::new("fida-finance", "fida.finance")]);
         let managed: Vec<&str> = orgs.dns_managed().map(|o| o.name.as_str()).collect();
         assert_eq!(managed, vec!["hr-home"]);
+    }
+
+    // ---- Fail closed: an unresolved organization must not delete records ----
+
+    /// A registry holding `quota-fitness` alongside the default organization.
+    fn orgs_with_quota_fitness() -> Orgs {
+        let mut orgs = Orgs::single(Org::test());
+        let mut quota = Org::new("quota-fitness", "quota.fitness");
+        quota.manage_dns = true;
+        orgs.extend([quota]);
+        orgs
+    }
+
+    /// One `quota.fitness` IngressRoute: the record the 09:37Z pass deleted.
+    fn quota_route() -> (Arc<IngressRoute>, Arc<Service>) {
+        let ir = make_ingress_route(
+            "quota",
+            "app",
+            "Host(`app.quota.fitness`)",
+            "app-svc",
+            labels(&[("hr-home.xyz/dns", "true")]),
+        );
+        let svc = make_service(
+            "quota",
+            "app-svc",
+            labels(&[("app", "app")]),
+            vec![(8080, "TCP")],
+        );
+        (ir, svc)
+    }
+
+    /// One route's desired state, with no pods.
+    fn desired_without_macvlan(
+        ir: &Arc<IngressRoute>,
+        svc: &Arc<Service>,
+        orgs: &Orgs,
+    ) -> DnsState {
+        build_desired_state(
+            std::slice::from_ref(ir),
+            &[],
+            std::slice::from_ref(svc),
+            traefik_ip(),
+            orgs,
+        )
+    }
+
+    /// Acceptance item 1: a failing `list_orgs()` (any target-list error that
+    /// leaves the registry incomplete) produces **no** delete calls.
+    #[test]
+    fn a_failed_org_lookup_deletes_nothing_from_the_zone() {
+        let (ir, svc) = quota_route();
+
+        // A healthy pass publishes the zone: anchor, alias, and the record.
+        let current = desired_without_macvlan(&ir, &svc, &orgs_with_quota_fitness());
+        assert!(current.contains_key("app.quota.fitness"));
+        assert!(current.contains_key("ha.quota.fitness"));
+
+        // The failing pass. `list_orgs()` errored, so `build_orgs` returns the
+        // default organization only and marks quota.fitness unresolved — the
+        // exact state at 2026-12-07T09:37:19Z.
+        let broken = crate::config::OrgBuild::without_zitadel_listing(
+            Orgs::single(Org::test()),
+            ["quota.fitness".to_owned()],
+        );
+        let mut desired = desired_without_macvlan(&ir, &svc, &broken.orgs);
+        assert!(
+            desired.is_empty(),
+            "an unresolved zone contributes nothing to desired state"
+        );
+
+        // Without the carry-forward this is a 29-record delete.
+        let naive = diff(&desired, &current);
+        assert_eq!(naive.remove.len(), current.len());
+
+        // With it, the pass is a no-op for the quarantined zone.
+        let carried = carry_forward_unresolved(&mut desired, &current, &broken.unresolved);
+        assert_eq!(carried, current.len());
+
+        let changes = diff(&desired, &current);
+        assert!(
+            changes.remove.is_empty(),
+            "a failed org listing must not delete records, got {:?}",
+            changes.remove
+        );
+        assert!(changes.add.is_empty());
+        assert!(changes.update.is_empty());
+    }
+
+    /// A zone that resolved normally is still reconciled: the carry-forward is
+    /// scoped to the quarantined zones, not the whole state.
+    #[test]
+    fn a_resolved_zone_is_still_reconciled() {
+        let (ir, svc) = quota_route();
+        let current = desired_without_macvlan(&ir, &svc, &orgs_with_quota_fitness());
+
+        let mut unresolved = crate::config::UnresolvedZones::default();
+        unresolved.insert("fida.finance");
+
+        let mut desired = desired_without_macvlan(&ir, &svc, &orgs_with_quota_fitness());
+        let carried = carry_forward_unresolved(&mut desired, &current, &unresolved);
+
+        assert_eq!(carried, 0);
+        assert!(diff(&desired, &current).remove.is_empty());
+    }
+
+    /// A healthy pass over an unchanged cluster produces no changes at all.
+    #[test]
+    fn a_healthy_pass_is_idempotent() {
+        let (ir, svc) = quota_route();
+        let current = desired_without_macvlan(&ir, &svc, &orgs_with_quota_fitness());
+
+        let mut desired = current.clone();
+        let carried = carry_forward_unresolved(&mut desired, &current, &Default::default());
+        assert_eq!(carried, 0);
+
+        let changes = diff(&desired, &current);
+        assert!(changes.add.is_empty() && changes.update.is_empty() && changes.remove.is_empty());
+    }
+
+    // ---- Fail closed: unstable macvlan discovery must not flap -direct ----
+
+    /// A `hass` route whose pod does (or does not) expose a macvlan IP.
+    fn macvlan_route_state(with_macvlan: bool) -> (DnsState, Arc<IngressRoute>, Arc<Service>) {
+        let ir = make_ingress_route(
+            "home",
+            "hass",
+            "Host(`hass.hr-home.xyz`)",
+            "hass-svc",
+            labels(&[("hr-home.xyz/dns", "true")]),
+        );
+        let svc = make_service(
+            "home",
+            "hass-svc",
+            labels(&[("app", "hass")]),
+            vec![(8123, "TCP")],
+        );
+        let multus = if with_macvlan {
+            Some(r#"[{"name":"default/lan-macvlan","ips":["192.168.2.51/24"]}]"#)
+        } else {
+            // The pod is still there; only its macvlan annotation is missing.
+            None
+        };
+        let pods = vec![make_pod(
+            "home",
+            "hass-pod",
+            labels(&[("app", "hass")]),
+            multus,
+        )];
+
+        let state = build_desired_state(
+            std::slice::from_ref(&ir),
+            &pods,
+            std::slice::from_ref(&svc),
+            traefik_ip(),
+            &orgs(),
+        );
+        (state, ir, svc)
+    }
+
+    #[test]
+    fn a_lost_macvlan_ip_does_not_delete_the_direct_record() {
+        let (current, ir, svc) = macvlan_route_state(true);
+        let direct = "hass-direct.hr-home.xyz";
+        assert!(current.contains_key(direct));
+        assert!(is_direct_entry(&current[direct]));
+
+        // Next pass: discovery produced no macvlan IP, so `-direct` is absent
+        // from desired state — this is the flap that restarted Unbound 18 times.
+        let mut desired = desired_without_macvlan(&ir, &svc, &orgs());
+        assert!(!desired.contains_key(direct));
+
+        let now = Instant::now();
+        let mut grace = DirectGrace::default();
+        let outcome = grace.carry_forward(&mut desired, &current, now, Duration::from_secs(3600));
+
+        assert_eq!(outcome.carried, vec![direct.to_owned()]);
+        assert!(outcome.expired.is_empty());
+        assert!(desired.contains_key(direct));
+
+        let changes = diff(&desired, &current);
+        assert!(
+            !changes.remove.contains(&direct.to_owned()),
+            "the -direct record must survive a single failed discovery"
+        );
+    }
+
+    #[test]
+    fn a_direct_record_is_dropped_once_the_grace_window_closes() {
+        let (current, ir, svc) = macvlan_route_state(true);
+        let direct = "hass-direct.hr-home.xyz";
+
+        let now = Instant::now();
+        let mut grace = DirectGrace::default();
+
+        // First missing pass: carried, and the window starts.
+        let mut first = desired_without_macvlan(&ir, &svc, &orgs());
+        let outcome = grace.carry_forward(&mut first, &current, now, Duration::from_secs(3600));
+        assert_eq!(outcome.carried, vec![direct.to_owned()]);
+
+        // An hour later discovery still has nothing: the pod really is gone, so
+        // the convenience name goes too.
+        let mut later = desired_without_macvlan(&ir, &svc, &orgs());
+        let outcome = grace.carry_forward(
+            &mut later,
+            &current,
+            now + Duration::from_secs(3601),
+            Duration::from_secs(3600),
+        );
+        assert!(outcome.carried.is_empty());
+        assert_eq!(outcome.expired, vec![direct.to_owned()]);
+        assert!(!later.contains_key(direct));
+        assert!(diff(&later, &current).remove.contains(&direct.to_owned()));
+    }
+
+    #[test]
+    fn a_recovered_direct_record_restarts_its_grace_window() {
+        let (current, _ir, _svc) = macvlan_route_state(true);
+        let direct = "hass-direct.hr-home.xyz";
+        let now = Instant::now();
+        let mut grace = DirectGrace::default();
+
+        // Missing once: window opens.
+        let mut missing = current.clone();
+        missing.remove(direct);
+        let outcome = grace.carry_forward(&mut missing, &current, now, Duration::from_secs(3600));
+        assert_eq!(outcome.carried, vec![direct.to_owned()]);
+
+        // Discovery produces it again: history is forgotten...
+        let mut recovered = current.clone();
+        grace.carry_forward(&mut recovered, &current, now, Duration::from_secs(3600));
+
+        // ...so the next loss gets a full window rather than the stale one.
+        let mut missing_again = current.clone();
+        missing_again.remove(direct);
+        let outcome = grace.carry_forward(
+            &mut missing_again,
+            &current,
+            now + Duration::from_secs(7200),
+            Duration::from_secs(3600),
+        );
+        assert_eq!(outcome.carried, vec![direct.to_owned()]);
+        assert!(outcome.expired.is_empty());
     }
 }

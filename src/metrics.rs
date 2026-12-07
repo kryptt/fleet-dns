@@ -20,6 +20,14 @@ pub struct Metrics {
     pub dhcp_reservations_total: Gauge,
     pub dhcp_pool_size: Gauge,
     pub ip_conflicts_total: Counter,
+    /// Records kept because their zone's organization could not be resolved.
+    pub records_carried_forward_total: Counter,
+    /// `-direct` records kept because their macvlan IP was not discovered.
+    pub direct_records_carried_total: Counter,
+    /// Passes refused by the deletion blast-radius guard.
+    pub mass_delete_refused_total: Counter,
+    /// Successful Unbound reconfigures (each one restarts the daemon).
+    pub unbound_reconfigures_total: Counter,
     pub process_resident_memory_bytes: Gauge<i64, AtomicI64>,
 }
 
@@ -85,6 +93,34 @@ impl Metrics {
             ip_conflicts_total.clone(),
         );
 
+        let records_carried_forward_total = Counter::default();
+        sub.register(
+            "records_carried_forward_total",
+            "DNS records kept because their zone's organization could not be resolved",
+            records_carried_forward_total.clone(),
+        );
+
+        let direct_records_carried_total = Counter::default();
+        sub.register(
+            "direct_records_carried_total",
+            "Direct macvlan records kept because their IP was not discovered",
+            direct_records_carried_total.clone(),
+        );
+
+        let mass_delete_refused_total = Counter::default();
+        sub.register(
+            "mass_delete_refused_total",
+            "Reconciliation passes refused by the deletion blast-radius guard",
+            mass_delete_refused_total.clone(),
+        );
+
+        let unbound_reconfigures_total = Counter::default();
+        sub.register(
+            "unbound_reconfigures_total",
+            "Unbound reconfigures issued (each one restarts the resolver daemon)",
+            unbound_reconfigures_total.clone(),
+        );
+
         let process_resident_memory_bytes = Gauge::<i64, AtomicI64>::default();
         registry.register(
             "process_resident_memory_bytes",
@@ -101,6 +137,10 @@ impl Metrics {
             dhcp_reservations_total,
             dhcp_pool_size,
             ip_conflicts_total,
+            records_carried_forward_total,
+            direct_records_carried_total,
+            mass_delete_refused_total,
+            unbound_reconfigures_total,
             process_resident_memory_bytes,
         }
     }

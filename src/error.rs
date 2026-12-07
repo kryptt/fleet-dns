@@ -23,6 +23,11 @@ pub enum Error {
 
     #[error("mail error: {0}")]
     Mail(String),
+
+    /// A pass was refused by policy: writing it would be unsafe (see the
+    /// deletion blast-radius guard in `config::DeleteGuard`).
+    #[error("policy error: {0}")]
+    Policy(String),
 }
 
 impl Error {
@@ -38,6 +43,7 @@ impl Error {
             Error::Cloudflare(_) => "cloudflare",
             Error::Zitadel(_) => "zitadel",
             Error::Mail(_) => "mail",
+            Error::Policy(_) => "policy",
         }
     }
 }

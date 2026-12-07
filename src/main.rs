@@ -14,13 +14,23 @@ use tokio::sync::Notify;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use fleet_dns::apply::FlushOutcome;
 use fleet_dns::config::Config;
 use fleet_dns::discovery;
 use fleet_dns::error::Error;
 use fleet_dns::metrics::Metrics;
 use fleet_dns::reconciler::Reconciler;
+use fleet_dns::shutdown::shutdown_signal;
 use fleet_dns::targets::cloudflare::CloudflareClient;
 use fleet_dns::targets::opnsense::OpnSenseClient;
+
+/// Budget for flushing a pending Unbound activation on shutdown.
+///
+/// Kubernetes' default `terminationGracePeriodSeconds` (30 s) is too tight for
+/// this, so the hr-home deployment raises it to 90 s (hr-fleet,
+/// `fleet/system/fleet-dns.yaml`). The flush must finish well inside that so
+/// the process still exits before kubelet escalates to SIGKILL.
+const SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(30);
 
 /// Build Cloudflare and OPNsense clients from the shared configuration.
 ///
@@ -220,25 +230,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Trigger first reconcile immediately.
     notify.notify_one();
 
-    // 13. Graceful shutdown on SIGTERM.
-    let shutdown = async {
-        tokio::signal::ctrl_c().await.ok();
-        info!("received shutdown signal");
-    };
+    // 13. Graceful shutdown: SIGTERM from Kubernetes, SIGINT from a local run.
+    let shutdown = shutdown_signal();
 
     if dry_run {
         info!("running in DRY-RUN mode");
     }
 
     tokio::select! {
-        _ = run_reconcile_loop(reconciler, mail, notify) => {}
+        _ = run_reconcile_loop(reconciler.clone(), mail, notify) => {}
         _ = shutdown => {
+            // A change whose activation is still inside the debounce window
+            // would die with the process, and the next pod — diffing against
+            // the router's already-written records — would never re-trigger
+            // it. Flush it now, bounded by the pod's grace period.
+            flush_pending_unbound_activation(&reconciler).await;
             info!("shutting down");
         }
     }
 
     http_handle.abort();
     Ok(())
+}
+
+/// Load a pending Unbound activation before the process exits.
+///
+/// The record write that made the activation necessary is already durable in
+/// the router's `config.xml`; only the `reconfigure` that loads it is missing,
+/// and waiting out `UNBOUND_APPLY_DELAY` (60 s) is not an option during pod
+/// termination. Nothing is sent when no activation is pending — a shutdown must
+/// not restart the resolver for no reason.
+async fn flush_pending_unbound_activation(reconciler: &Reconciler) {
+    if !reconciler.unbound_apply_pending() {
+        info!("no Unbound activation pending; nothing to flush on shutdown");
+        return;
+    }
+
+    match reconciler
+        .flush_pending_unbound(SHUTDOWN_FLUSH_BUDGET)
+        .await
+    {
+        FlushOutcome::Applied { version } => info!(
+            version,
+            budget_s = SHUTDOWN_FLUSH_BUDGET.as_secs(),
+            "Unbound reconfigured before exit (flushed pending activation)"
+        ),
+        FlushOutcome::Failed { version, error } => warn!(
+            version,
+            error = %error,
+            "could not flush the pending Unbound activation; the record stays written but unloaded"
+        ),
+        FlushOutcome::TimedOut { version } => warn!(
+            version,
+            budget_s = SHUTDOWN_FLUSH_BUDGET.as_secs(),
+            "timed out flushing the pending Unbound activation"
+        ),
+        FlushOutcome::Busy => {
+            warn!("the Unbound apply loop was mid-reconfigure at shutdown; not flushing again")
+        }
+        FlushOutcome::Idle => info!("no Unbound activation pending; nothing to flush on shutdown"),
+    }
 }
 
 /// Run the reconcile loop, waking on each `Notify` signal.

@@ -10,6 +10,7 @@ pub mod mail;
 pub mod metrics;
 pub mod oidc_state;
 pub mod reconciler;
+pub mod shutdown;
 pub mod state;
 pub mod targets;
 pub mod traefik;

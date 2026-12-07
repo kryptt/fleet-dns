@@ -1,6 +1,6 @@
 [package]
 name = "fleet-dns"
-version = "0.13.1"
+version = "0.13.2"
 edition = "2024"
 
 [dependencies]
@@ -30,4 +30,8 @@ opt-level = "z"
 [dev-dependencies]
 # `start_paused` gives the debounce tests a deterministic clock.
 tokio = { version = "1", features = ["test-util"] }
+# Raising SIGTERM in-process to test the shutdown future needs `raise(3)`; the
+# process-wide handler is installed before the raise, so the test harness never
+# sees the default disposition.
+libc = "0.2"
 

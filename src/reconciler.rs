@@ -10,7 +10,7 @@ use kube::{Api, Client};
 use tracing::{debug, error, info, warn};
 
 use crate::ReconcileStats;
-use crate::apply::DebouncedApply;
+use crate::apply::{DebouncedApply, FlushOutcome, flush_pending};
 use crate::config::{Config, OrgBuild, UnresolvedZones};
 use crate::crd::{CoreDnsPolicy, DhcpConfig, DhcpReservation, OidcApplication, Organization};
 use crate::error::Error;
@@ -60,6 +60,9 @@ pub struct Reconciler {
     /// `reconfigure` that restarts the daemon waits for the stream to go quiet
     /// (see [`DebouncedApply`] and [`Self::run_unbound_apply_loop`]).
     unbound_apply: DebouncedApply,
+    /// Held while a `reconfigure` is in flight, so the apply loop and the
+    /// shutdown flush never restart the resolver twice for one change.
+    unbound_apply_gate: tokio::sync::Mutex<()>,
     /// Grace bookkeeping for `-direct` records whose macvlan IP vanished from
     /// one pass (see [`DirectGrace`]).
     direct_grace: Mutex<DirectGrace>,
@@ -103,6 +106,7 @@ impl Reconciler {
             current_state: Mutex::new(DnsState::new()),
             wan_ip: Mutex::new(None),
             unbound_apply,
+            unbound_apply_gate: tokio::sync::Mutex::new(()),
             direct_grace: Mutex::new(DirectGrace::default()),
         }
     }
@@ -831,6 +835,10 @@ impl Reconciler {
         loop {
             let version = self.unbound_apply.wait_for_quiescence().await;
 
+            // One `reconfigure` at a time: the shutdown flush takes the same
+            // gate, so a flush that fires while the loop is applying waits for
+            // it instead of restarting the resolver a second time.
+            let _gate = self.unbound_apply_gate.lock().await;
             match self.opnsense.unbound_reconfigure().await {
                 Ok(()) => {
                     self.unbound_apply.finish(version);
@@ -853,6 +861,42 @@ impl Reconciler {
                 }
             }
         }
+    }
+
+    /// Whether a written record is still waiting for its Unbound activation.
+    #[must_use]
+    pub fn unbound_apply_pending(&self) -> bool {
+        self.unbound_apply.is_pending()
+    }
+
+    /// Flush a pending Unbound activation without waiting for the quiet
+    /// window, bounded by `budget`.
+    ///
+    /// Called on shutdown: the record write is already durable in the router's
+    /// `config.xml`, so the only thing missing is the `reconfigure` that loads
+    /// it. Waiting out `UNBOUND_APPLY_DELAY` is not possible when the pod is
+    /// being terminated — the activation would die with the process and, since
+    /// the next pod diffs against the router's already-written records, nothing
+    /// would re-trigger it.
+    pub async fn flush_pending_unbound(&self, budget: Duration) -> FlushOutcome<Error> {
+        if self.config.dry_run {
+            return FlushOutcome::Idle;
+        }
+
+        let deadline = tokio::time::Instant::now() + budget;
+        // Serialise with the apply loop. If it is mid-apply we simply wait for
+        // it: that apply already reads the config we wrote, so the pending
+        // change is covered by it.
+        let Ok(_gate) = tokio::time::timeout_at(deadline, self.unbound_apply_gate.lock()).await
+        else {
+            return FlushOutcome::Busy;
+        };
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        flush_pending(&self.unbound_apply, remaining, || {
+            self.opnsense.unbound_reconfigure()
+        })
+        .await
     }
 }
 

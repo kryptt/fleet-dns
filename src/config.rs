@@ -1,6 +1,26 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::{error::Error, state::parse_duration};
+
+/// Default `MAX_DELETES_PER_PASS`: the most records one pass may remove.
+pub const DEFAULT_MAX_DELETES_PER_PASS: usize = 10;
+
+/// Default `MAX_DELETE_RATIO`: the most a pass may remove, as a fraction of
+/// the records currently published.
+pub const DEFAULT_MAX_DELETE_RATIO: f64 = 0.25;
+
+/// Default `MIN_RECORDS_FOR_RATIO`: below this many published records the
+/// ratio guard is meaningless, so only the absolute bound applies.
+pub const DEFAULT_MIN_RECORDS_FOR_RATIO: usize = 20;
+
+/// Default `UNBOUND_APPLY_DELAY`: how long the record stream must be quiet
+/// before Unbound is reconfigured.
+pub const DEFAULT_UNBOUND_APPLY_DELAY: Duration = Duration::from_secs(60);
+
+/// Default `DIRECT_RECORD_GRACE`: how long a `-direct` record outlives the
+/// loss of its macvlan IP before it is considered gone for good.
+pub const DEFAULT_DIRECT_RECORD_GRACE: Duration = Duration::from_secs(3600);
 
 /// Application configuration, loaded from environment variables.
 ///
@@ -25,6 +45,16 @@ pub struct Config {
     /// Name of the Zitadel organization to treat as the default, i.e. the one
     /// used by any CRD that names no organization.
     pub default_org: String,
+
+    /// Blast-radius limit on deletions for a single pass.
+    pub delete_guard: DeleteGuard,
+
+    /// Quiet window before an Unbound reconfigure (`UNBOUND_APPLY_DELAY`).
+    pub unbound_apply_delay: Duration,
+
+    /// How long a `-direct` record survives a failed macvlan lookup
+    /// (`DIRECT_RECORD_GRACE`).
+    pub direct_record_grace: Duration,
 
     // Optional: Zitadel OIDC management (all must be set to enable)
     pub zitadel_url: Option<String>,
@@ -285,6 +315,166 @@ impl Orgs {
     }
 }
 
+/// Zones whose owning organization could not be resolved during a pass.
+///
+/// A hostname in such a zone resolves to no organization, so it never enters
+/// the desired state and — before this existed — was deleted as an orphan.
+/// On 2026-12-07 one transient `list_orgs()` failure emptied that set for
+/// `quota.fitness` and 29 records were deleted, blackholing the zone for four
+/// minutes. Records in an unresolved zone are now carried forward unchanged.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UnresolvedZones {
+    zones: BTreeSet<String>,
+}
+
+impl UnresolvedZones {
+    /// Record a zone whose organization could not be resolved. Blank zones are
+    /// ignored (an organization with no zone owns no records).
+    pub fn insert(&mut self, zone: &str) {
+        let zone = zone.trim().trim_end_matches('.');
+        if !zone.is_empty() {
+            self.zones.insert(zone.to_owned());
+        }
+    }
+
+    /// True when `hostname` is the zone itself or sits inside it.
+    #[must_use]
+    pub fn contains_hostname(&self, hostname: &str) -> bool {
+        self.zones
+            .iter()
+            .any(|zone| hostname == zone || hostname.ends_with(&format!(".{zone}")))
+    }
+
+    /// Number of unresolved zones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.zones.len()
+    }
+
+    /// True when every declared organization resolved.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.zones.is_empty()
+    }
+
+    /// The unresolved zones, for logging.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.zones.iter().map(String::as_str)
+    }
+}
+
+/// The organization registry for one pass, plus the zones it could not resolve.
+#[derive(Debug, Clone)]
+pub struct OrgBuild {
+    pub orgs: Orgs,
+    /// Zones whose organization is missing from this pass's registry, because
+    /// Zitadel could not be listed or a declared organization could not be
+    /// resolved. Their published records are carried forward, never deleted.
+    pub unresolved: UnresolvedZones,
+}
+
+impl OrgBuild {
+    /// The registry a pass gets when the Zitadel organization listing failed:
+    /// the env-configured default only, with every declared zone marked
+    /// unresolved so no DNS target removes anything from it.
+    #[must_use]
+    pub fn without_zitadel_listing(
+        default: Orgs,
+        declared_zones: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut unresolved = UnresolvedZones::default();
+        for zone in declared_zones {
+            unresolved.insert(&zone);
+        }
+        Self {
+            orgs: default,
+            unresolved,
+        }
+    }
+}
+
+/// Blast-radius limit on how many DNS records a single pass may delete.
+///
+/// The 09:37Z outage removed 29 of roughly 60 published records in one pass.
+/// A pass that would remove more than `max_absolute` records, or more than
+/// `max_ratio` of the published set once it holds at least `min_records`, is
+/// refused outright: nothing is written and the next pass retries. Refusing
+/// loudly is strictly better than deleting a zone because one upstream call
+/// returned an error.
+#[derive(Debug, Clone, Copy)]
+pub struct DeleteGuard {
+    /// Hard cap on removals in one pass.
+    pub max_absolute: usize,
+    /// Cap as a fraction of the records currently published.
+    pub max_ratio: f64,
+    /// Publish count below which `max_ratio` is not applied.
+    pub min_records: usize,
+    /// `ALLOW_MASS_DELETE=true`: operator override for a deliberate teardown.
+    pub allow_mass_delete: bool,
+}
+
+impl Default for DeleteGuard {
+    fn default() -> Self {
+        Self {
+            max_absolute: DEFAULT_MAX_DELETES_PER_PASS,
+            max_ratio: DEFAULT_MAX_DELETE_RATIO,
+            min_records: DEFAULT_MIN_RECORDS_FOR_RATIO,
+            allow_mass_delete: false,
+        }
+    }
+}
+
+/// Why a pass was refused: which limit it would have crossed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteRefused {
+    pub deletes: usize,
+    pub published: usize,
+    /// Human-readable description of the limit that was crossed.
+    pub limit: String,
+}
+
+impl std::fmt::Display for DeleteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "removals would delete {} of {} published records ({})",
+            self.deletes, self.published, self.limit
+        )
+    }
+}
+
+impl DeleteGuard {
+    /// Check a planned removal count against the limits. `published` is the
+    /// number of records in the current state.
+    pub fn check(&self, deletes: usize, published: usize) -> Result<(), DeleteRefused> {
+        if self.allow_mass_delete {
+            return Ok(());
+        }
+
+        let mut crossed: Option<String> = None;
+        if deletes > self.max_absolute {
+            crossed = Some(format!("more than {} in one pass", self.max_absolute));
+        } else if published >= self.min_records {
+            let ratio = deletes as f64 / published as f64;
+            if ratio > self.max_ratio {
+                crossed = Some(format!(
+                    "more than {:.0}% of the published zone",
+                    self.max_ratio * 100.0
+                ));
+            }
+        }
+
+        match crossed {
+            Some(limit) => Err(DeleteRefused {
+                deletes,
+                published,
+                limit,
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 impl Config {
     /// Load configuration from environment variables.
     ///
@@ -305,6 +495,15 @@ impl Config {
     /// - `UNBOUND_ANCHOR` (default: `ha.{DNS_ZONE}`)
     /// - `CLOUDFLARE_CNAME_TARGET` (default: `origin.{DNS_ZONE}`)
     /// - `ORG_NAME` (default `"hr-home"`) — name of the default organization
+    /// - `MAX_DELETES_PER_PASS` (default `10`) — blast-radius cap on removals
+    /// - `MAX_DELETE_RATIO` (default `0.25`) — cap as a fraction of the zone
+    /// - `MIN_RECORDS_FOR_RATIO` (default `20`) — publish count above which the
+    ///   ratio cap applies
+    /// - `ALLOW_MASS_DELETE` (default `false`) — operator override for the guard
+    /// - `UNBOUND_APPLY_DELAY` (default `"60s"`) — quiet window before an
+    ///   Unbound reconfigure; `0s` restores inline applies
+    /// - `DIRECT_RECORD_GRACE` (default `"1h"`) — how long a `-direct` record
+    ///   survives a failed macvlan lookup
     pub fn from_env() -> Result<Self, Error> {
         let cloudflare_api_token = require_env("CLOUDFLARE_API_TOKEN")?;
         let cloudflare_zone_id = require_env("CLOUDFLARE_ZONE_ID")?;
@@ -325,6 +524,23 @@ impl Config {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
+        // Blast-radius guard on deletions, and the two timing knobs that keep
+        // a burst of churn from costing a burst of Unbound restarts.
+        let delete_guard = DeleteGuard {
+            max_absolute: optional_usize("MAX_DELETES_PER_PASS", DEFAULT_MAX_DELETES_PER_PASS)?,
+            max_ratio: optional_ratio("MAX_DELETE_RATIO", DEFAULT_MAX_DELETE_RATIO)?,
+            min_records: optional_usize("MIN_RECORDS_FOR_RATIO", DEFAULT_MIN_RECORDS_FOR_RATIO)?,
+            allow_mass_delete: std::env::var("ALLOW_MASS_DELETE")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
+        };
+
+        let unbound_apply_delay =
+            optional_duration("UNBOUND_APPLY_DELAY", DEFAULT_UNBOUND_APPLY_DELAY)?;
+
+        let direct_record_grace =
+            optional_duration("DIRECT_RECORD_GRACE", DEFAULT_DIRECT_RECORD_GRACE)?;
+
         // Zitadel OIDC (all optional — feature disabled if any are missing)
         let zitadel_url = std::env::var("ZITADEL_URL").ok();
         let zitadel_key_id = std::env::var("ZITADEL_KEY_ID").ok();
@@ -342,6 +558,9 @@ impl Config {
             dry_run,
             orgs,
             default_org,
+            delete_guard,
+            unbound_apply_delay,
+            direct_record_grace,
             zitadel_url,
             zitadel_key_id,
             zitadel_user_id,
@@ -382,6 +601,33 @@ fn optional_duration(name: &str, default: Duration) -> Result<Duration, Error> {
         Err(_) => Ok(default),
         Ok(val) => parse_duration(&val)
             .ok_or_else(|| Error::Config(format!("invalid duration for {name}: {val:?}"))),
+    }
+}
+
+/// Read an optional count env var, falling back to a default.
+fn optional_usize(name: &str, default: usize) -> Result<usize, Error> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(val) => val
+            .trim()
+            .parse()
+            .map_err(|e| Error::Config(format!("invalid count for {name}: {val:?} ({e})"))),
+    }
+}
+
+/// Read an optional ratio env var (0..=1), falling back to a default.
+fn optional_ratio(name: &str, default: f64) -> Result<f64, Error> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(val) => match val.trim().parse::<f64>() {
+            Ok(ratio) if (0.0..=1.0).contains(&ratio) => Ok(ratio),
+            Ok(ratio) => Err(Error::Config(format!(
+                "{name} must be between 0 and 1, got {ratio}"
+            ))),
+            Err(e) => Err(Error::Config(format!(
+                "invalid ratio for {name}: {val:?} ({e})"
+            ))),
+        },
     }
 }
 
@@ -584,5 +830,101 @@ mod tests {
     #[test]
     fn dry_run_parsing_numeric_one() {
         assert_dry_run_enabled("1");
+    }
+
+    #[test]
+    fn delete_guard_refuses_the_0937z_blast_radius() {
+        // The outage: 29 of ~60 published records removed in one pass.
+        let guard = DeleteGuard::default();
+        let refused = guard.check(29, 60).expect_err("must refuse");
+        assert_eq!(refused.deletes, 29);
+        assert_eq!(refused.published, 60);
+    }
+
+    #[test]
+    fn delete_guard_allows_routine_churn() {
+        let guard = DeleteGuard::default();
+        // A preview alias going away, or a couple of -direct records.
+        assert!(guard.check(1, 60).is_ok());
+        assert!(guard.check(2, 60).is_ok());
+        // Ten is the absolute cap, not "fewer than ten".
+        assert!(guard.check(10, 60).is_ok());
+        assert!(guard.check(11, 60).is_err());
+    }
+
+    #[test]
+    fn delete_guard_applies_the_ratio_to_large_zones() {
+        let guard = DeleteGuard::default();
+        // 10 of 200 is 5%: allowed. 40 of 200 is 20%: still allowed by ratio,
+        // refused by the absolute cap.
+        assert!(guard.check(10, 200).is_ok());
+        assert!(guard.check(40, 200).is_err());
+
+        // A ratio-only breach is reachable with a high absolute cap.
+        let ratio_only = DeleteGuard {
+            max_absolute: 100,
+            ..guard
+        };
+        assert!(ratio_only.check(60, 200).is_err());
+        assert!(ratio_only.check(50, 200).is_ok());
+    }
+
+    #[test]
+    fn delete_guard_ignores_the_ratio_for_small_zones() {
+        // Four records published, three of them legitimately stale: the ratio
+        // would be 75%, but there is nothing zone-sized to protect.
+        let guard = DeleteGuard::default();
+        assert!(guard.check(3, 4).is_ok());
+    }
+
+    #[test]
+    fn delete_guard_override_allows_an_explicit_teardown() {
+        let guard = DeleteGuard {
+            allow_mass_delete: true,
+            ..DeleteGuard::default()
+        };
+        assert!(guard.check(500, 500).is_ok());
+    }
+
+    #[test]
+    fn unresolved_zones_match_the_zone_and_its_children() {
+        let mut unresolved = UnresolvedZones::default();
+        unresolved.insert("quota.fitness");
+        // A trailing dot on the CRD's zone must not defeat the match.
+        unresolved.insert("hr-home.xyz.");
+
+        assert!(unresolved.contains_hostname("quota.fitness"));
+        assert!(unresolved.contains_hostname("app.quota.fitness"));
+        assert!(unresolved.contains_hostname("ha.hr-home.xyz"));
+        assert!(!unresolved.contains_hostname("notquota.fitness"));
+        assert!(!unresolved.contains_hostname("quota.fitness.example"));
+        assert_eq!(unresolved.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_org_listing_marks_every_declared_zone_unresolved() {
+        // What build_orgs takes on the `list_orgs()` error path. This is the
+        // 2026-12-07T09:37:19Z failure: the registry collapses to the
+        // env-configured default, and the declared zones must be quarantined
+        // instead of being emptied.
+        let build = OrgBuild::without_zitadel_listing(
+            Orgs::single(Org::new("hr-home", "hr-home.xyz")),
+            ["quota.fitness".to_owned(), "fida.finance".to_owned()],
+        );
+
+        assert_eq!(build.orgs.len(), 1);
+        assert!(build.orgs.by_name("quota-fitness").is_none());
+        assert!(build.unresolved.contains_hostname("app.quota.fitness"));
+        assert!(build.unresolved.contains_hostname("iw.fida.finance"));
+        assert_eq!(build.unresolved.len(), 2);
+    }
+
+    #[test]
+    fn a_clean_pass_reports_no_unresolved_zones() {
+        let build = OrgBuild {
+            orgs: Orgs::single(Org::new("hr-home", "hr-home.xyz")),
+            unresolved: UnresolvedZones::default(),
+        };
+        assert!(build.unresolved.is_empty());
     }
 }

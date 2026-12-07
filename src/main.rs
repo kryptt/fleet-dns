@@ -200,6 +200,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ready.store(true, Ordering::Release);
     info!("all reflector stores synced; ready");
 
+    // 11b. Coalesced Unbound activation. Record writes happen inline in each
+    //      pass; the daemon-restarting `reconfigure` fires once the change
+    //      stream has been quiet for UNBOUND_APPLY_DELAY.
+    tokio::spawn(reconciler.clone().run_unbound_apply_loop());
+
     // 12. Reconcile loop with Notify-based signaling.
     let notify = Arc::new(Notify::new());
 

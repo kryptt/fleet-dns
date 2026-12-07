@@ -973,12 +973,11 @@ impl OpnSenseClient {
             }
         }
 
+        // Activation is the caller's job: `reconfigure` restarts the resolver
+        // daemon, so the reconciler coalesces it (see
+        // `Reconciler::run_unbound_apply_loop`) instead of paying one restart
+        // per changed record.
         let mutated = stats.created > 0 || stats.updated > 0 || stats.deleted > 0;
-
-        if mutated && !dry_run {
-            self.unbound_reconfigure().await?;
-            info!("Unbound reconfigured");
-        }
 
         if mutated {
             info!(

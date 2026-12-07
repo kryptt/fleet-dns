@@ -556,9 +556,20 @@ pub fn carry_forward_unresolved(
 /// never make [`DirectGrace`] hold a record whose owner cannot be identified.
 #[must_use]
 fn direct_parent(hostname: &str) -> Option<String> {
-    let (first, rest) = hostname.split_once('.')?;
-    let base = first.strip_suffix("-direct")?;
-    Some(format!("{base}.{rest}"))
+    // The marker sits on the label right before the zone, and
+    // `build_desired_state` appends it to the *whole* host, so a dotted
+    // subdomain keeps its dots: `a.b-direct.hr-home.xyz` -> `a.b.hr-home.xyz`.
+    let marker = "-direct.";
+    let idx = hostname.rfind(marker)?;
+    if idx == 0 {
+        // A bare `-direct.<zone>` derives from nothing.
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        &hostname[..idx],
+        &hostname[idx + "-direct".len()..]
+    ))
 }
 
 /// Outcome of [`DirectGrace::carry_forward`], for logging.
@@ -2349,6 +2360,14 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
         );
         assert_eq!(direct_parent("hass.hr-home.xyz"), None);
         assert_eq!(direct_parent("condirect.hr-home.xyz"), None);
+        // The emitter appends the marker to the whole host, so a dotted
+        // subdomain keeps its dots (`a.b-direct.<zone>` derives from
+        // `a.b.<zone>`, not from `a.<zone>`); 0.13.0 split on the first dot.
+        assert_eq!(
+            direct_parent("a.b-direct.hr-home.xyz").as_deref(),
+            Some("a.b.hr-home.xyz")
+        );
+        assert_eq!(direct_parent("-direct.hr-home.xyz"), None);
     }
 
     #[test]

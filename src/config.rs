@@ -19,7 +19,9 @@ pub const DEFAULT_MIN_RECORDS_FOR_RATIO: usize = 20;
 pub const DEFAULT_UNBOUND_APPLY_DELAY: Duration = Duration::from_secs(60);
 
 /// Default `DIRECT_RECORD_GRACE`: how long a `-direct` record outlives the
-/// loss of its macvlan IP before it is considered gone for good.
+/// loss of its macvlan IP *and* of its owning route. A record whose route is
+/// still declared is held indefinitely — a scale-to-zero workload is asleep,
+/// not gone.
 pub const DEFAULT_DIRECT_RECORD_GRACE: Duration = Duration::from_secs(3600);
 
 /// Application configuration, loaded from environment variables.
@@ -52,8 +54,9 @@ pub struct Config {
     /// Quiet window before an Unbound reconfigure (`UNBOUND_APPLY_DELAY`).
     pub unbound_apply_delay: Duration,
 
-    /// How long a `-direct` record survives a failed macvlan lookup
-    /// (`DIRECT_RECORD_GRACE`).
+    /// How long a `-direct` record survives a failed macvlan lookup when its
+    /// owning IngressRoute is gone too (`DIRECT_RECORD_GRACE`). Records whose
+    /// route still exists are held without expiry.
     pub direct_record_grace: Duration,
 
     // Optional: Zitadel OIDC management (all must be set to enable)
@@ -503,7 +506,8 @@ impl Config {
     /// - `UNBOUND_APPLY_DELAY` (default `"60s"`) — quiet window before an
     ///   Unbound reconfigure; `0s` restores inline applies
     /// - `DIRECT_RECORD_GRACE` (default `"1h"`) — how long a `-direct` record
-    ///   survives a failed macvlan lookup
+    ///   survives a failed macvlan lookup once its IngressRoute is gone as well
+    ///   (a record whose route still exists is held while the workload sleeps)
     pub fn from_env() -> Result<Self, Error> {
         let cloudflare_api_token = require_env("CLOUDFLARE_API_TOKEN")?;
         let cloudflare_zone_id = require_env("CLOUDFLARE_ZONE_ID")?;

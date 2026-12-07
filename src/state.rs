@@ -521,13 +521,6 @@ pub fn diff(desired: &DnsState, current: &DnsState) -> DnsChanges {
 /// (see [`build_desired_state`]).
 const DIRECT_SOURCE_SUFFIX: &str = "/direct";
 
-/// True when this entry is a `-direct` macvlan override: a LAN convenience
-/// name that exists only while the backing pod's macvlan IP is discoverable.
-#[must_use]
-pub fn is_direct_entry(entry: &DnsEntry) -> bool {
-    entry.source.ends_with(DIRECT_SOURCE_SUFFIX)
-}
-
 /// Keep every published record whose zone's organization could not be resolved
 /// in this pass.
 ///
@@ -608,52 +601,113 @@ pub struct DirectGrace {
     missing_since: BTreeMap<String, Instant>,
 }
 
+/// Build the `-direct` entry [`DirectGrace`] holds: exactly what
+/// [`build_desired_state`] would emit for the same pod, but pointed at the IP
+/// the router currently publishes.
+fn direct_entry_from(owner: &DnsEntry, hostname: &str, ip: IpAddr) -> DnsEntry {
+    DnsEntry {
+        hostname: hostname.to_owned(),
+        org: owner.org.clone(),
+        lan_ip: ip,
+        macvlan_ip: None,
+        cloudflare_mode: CloudflareMode::Skip,
+        wan_expose: WanExpose::Skip,
+        dns_ttl: owner.dns_ttl,
+        reconcile_interval: owner.reconcile_interval,
+        managed: true,
+        source: format!("{}{}", owner.source, DIRECT_SOURCE_SUFFIX),
+        unbound_alias_target: None,
+    }
+}
+
 impl DirectGrace {
     /// Keep `-direct` records that discovery dropped in this pass.
     ///
-    /// `now` is passed in rather than read from the clock so the grace window
-    /// is testable. Records present in `desired` again forget their history.
+    /// `now` is passed in rather than read from the clock so the grace window is
+    /// testable. Records present in `desired` again forget their history.
+    ///
+    /// `published` is what the **router** serves right now (`(hostname, ip)`), and
+    /// it is the candidate set: the deletion runs in the targets against the router,
+    /// so a record that is absent from `desired` is deleted on the same pass, and
+    /// the in-memory cache is empty after every restart (i.e. after every deploy).
+    /// A cache-only view would therefore delete every sleeping workload's name on
+    /// the first pass after a rollout — measured on 0.13.0 at 2026-12-07 13:26Z.
     pub fn carry_forward(
         &mut self,
         desired: &mut DnsState,
         current: &DnsState,
+        published: &[(String, IpAddr)],
         now: Instant,
         max_age: Duration,
     ) -> DirectCarry {
-        // Forget records discovery produced again, and records that no longer
-        // exist at all, so their next disappearance starts a fresh window.
+        let mut published_ips: BTreeMap<&str, IpAddr> = BTreeMap::new();
+        for (hostname, ip) in published {
+            if direct_parent(hostname).is_some() {
+                published_ips.insert(hostname.as_str(), *ip);
+            }
+        }
+
+        // Forget records discovery produced again, and records neither the router
+        // nor the cache knows about, so their next disappearance starts a fresh
+        // window.
         self.missing_since.retain(|hostname, _| {
-            !desired.contains_key(hostname) && current.contains_key(hostname)
+            !desired.contains_key(hostname)
+                && (published_ips.contains_key(hostname.as_str()) || current.contains_key(hostname))
         });
+
+        // The router's view first (cold-start safe), then anything the cache still
+        // remembers that the router already stopped serving.
+        let mut candidates: Vec<&str> = published_ips.keys().copied().collect();
+        candidates.extend(
+            current
+                .keys()
+                .filter(|hostname| {
+                    direct_parent(hostname).is_some()
+                        && !published_ips.contains_key(hostname.as_str())
+                })
+                .map(String::as_str),
+        );
 
         let mut outcome = DirectCarry::default();
 
-        for (hostname, entry) in current {
-            if desired.contains_key(hostname) || !is_direct_entry(entry) {
+        for hostname in candidates {
+            if desired.contains_key(hostname) {
                 continue;
             }
 
             let first_missing = !self.missing_since.contains_key(hostname);
-            let since = *self.missing_since.entry(hostname.clone()).or_insert(now);
+            let since = *self.missing_since.entry(hostname.to_owned()).or_insert(now);
 
             // The record's owner is the IngressRoute hostname it derives from.
-            // While that hostname is still declared, the name is asleep, not
-            // gone: hold it with its last known macvlan IP, with no expiry.
-            let owner_alive =
-                direct_parent(hostname).is_some_and(|parent| desired.contains_key(&parent));
+            // While that hostname is still declared, the name is asleep, not gone:
+            // hold it with the last IP the router served, with no expiry.
+            let owner = direct_parent(hostname).and_then(|parent| desired.get(&parent).cloned());
+            // Prefer what the router publishes; fall back to the cached entry's
+            // address when the router already stopped serving this name.
+            let last_ip = published_ips
+                .get(hostname)
+                .copied()
+                .or_else(|| current.get(hostname).map(|entry| entry.lan_ip));
 
-            if owner_alive {
-                desired.insert(hostname.clone(), entry.clone());
-                outcome.carried.push(hostname.clone());
-                outcome.held.push(hostname.clone());
+            if let (Some(owner), Some(ip)) = (owner, last_ip) {
+                desired.insert(hostname.to_owned(), direct_entry_from(&owner, hostname, ip));
+                outcome.carried.push(hostname.to_owned());
+                outcome.held.push(hostname.to_owned());
                 if first_missing {
-                    outcome.newly_held.push(hostname.clone());
+                    outcome.newly_held.push(hostname.to_owned());
                 }
-            } else if now.saturating_duration_since(since) <= max_age {
-                desired.insert(hostname.clone(), entry.clone());
-                outcome.carried.push(hostname.clone());
-            } else {
-                outcome.expired.push(hostname.clone());
+                continue;
+            }
+
+            // No owner: the route itself is gone (deleted, or its zone failed to
+            // resolve), which is an operator action — a short window rides out a
+            // transient one, then the name goes.
+            match current.get(hostname) {
+                Some(entry) if now.saturating_duration_since(since) <= max_age => {
+                    desired.insert(hostname.to_owned(), entry.clone());
+                    outcome.carried.push(hostname.to_owned());
+                }
+                _ => outcome.expired.push(hostname.to_owned()),
             }
         }
 
@@ -2138,12 +2192,24 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
         (state, ir, svc)
     }
 
+    /// The `(hostname, ip)` pairs the router would publish for `state`: the
+    /// hold's candidate set, which must not come from the (post-restart empty)
+    /// cache.
+    fn published_from(state: &DnsState) -> Vec<(String, IpAddr)> {
+        state
+            .iter()
+            .filter(|(hostname, _)| direct_parent(hostname).is_some())
+            .map(|(hostname, entry)| (hostname.clone(), entry.lan_ip))
+            .collect()
+    }
+
     #[test]
     fn a_lost_macvlan_ip_does_not_delete_the_direct_record() {
         let (current, ir, svc) = macvlan_route_state(true);
         let direct = "hass-direct.hr-home.xyz";
         assert!(current.contains_key(direct));
-        assert!(is_direct_entry(&current[direct]));
+        assert!(current[direct].source.ends_with("/direct"));
+        let published = published_from(&current);
 
         // Next pass: discovery produced no macvlan IP, so `-direct` is absent
         // from desired state — this is the flap that restarted Unbound 18 times.
@@ -2152,7 +2218,13 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
 
         let now = Instant::now();
         let mut grace = DirectGrace::default();
-        let outcome = grace.carry_forward(&mut desired, &current, now, Duration::from_secs(3600));
+        let outcome = grace.carry_forward(
+            &mut desired,
+            &current,
+            &published,
+            now,
+            Duration::from_secs(3600),
+        );
 
         assert_eq!(outcome.carried, vec![direct.to_owned()]);
         assert!(outcome.expired.is_empty());
@@ -2177,14 +2249,32 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
         assert!(!desired.contains_key(direct));
         assert!(desired.contains_key("hass.hr-home.xyz"));
 
+        // A **cold start**: `missing_since` is empty and the cache is empty
+        // (everything the reconciler knows is what the router publishes), which
+        // is the state after every deploy.
+        let published = published_from(&current);
         let now = Instant::now();
         let mut grace = DirectGrace::default();
 
-        let outcome = grace.carry_forward(&mut desired, &current, now, Duration::from_secs(3600));
+        let outcome = grace.carry_forward(
+            &mut desired,
+            &DnsState::default(),
+            &published,
+            now,
+            Duration::from_secs(3600),
+        );
         assert_eq!(outcome.carried, vec![direct.to_owned()]);
         assert_eq!(outcome.held, vec![direct.to_owned()]);
         assert_eq!(outcome.newly_held, vec![direct.to_owned()]);
         assert!(outcome.expired.is_empty());
+
+        // The held entry is the one `build_desired_state` would have emitted.
+        let held = &desired[direct];
+        assert_eq!(held.lan_ip, "192.168.2.51".parse::<IpAddr>().unwrap());
+        assert!(held.source.ends_with("/direct"));
+        assert_eq!(held.org, "hr-home");
+        assert!(held.managed);
+        assert_eq!(held.unbound_alias_target, None);
 
         // Ten hours of sleep later it is still the same answer: no expiry while
         // the route exists, and no diff for the target to act on.
@@ -2192,7 +2282,8 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
             let mut later = desired_without_macvlan(&ir, &svc, &orgs());
             let outcome = grace.carry_forward(
                 &mut later,
-                &current,
+                &DnsState::default(),
+                &published,
                 now + Duration::from_secs(hours * 3600),
                 Duration::from_secs(3600),
             );
@@ -2213,14 +2304,22 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
     fn a_direct_record_goes_when_its_owning_route_is_deleted() {
         let (current, _ir, _svc) = macvlan_route_state(true);
         let direct = "hass-direct.hr-home.xyz";
+        let published = published_from(&current);
 
         let now = Instant::now();
         let mut grace = DirectGrace::default();
 
         // The IngressRoute itself is gone, so nothing in desired names either
-        // the parent or the -direct record. The window opens...
+        // the parent or the -direct record, while the router still publishes
+        // the record. The window opens...
         let mut first = DnsState::default();
-        let outcome = grace.carry_forward(&mut first, &current, now, Duration::from_secs(3600));
+        let outcome = grace.carry_forward(
+            &mut first,
+            &current,
+            &published,
+            now,
+            Duration::from_secs(3600),
+        );
         assert_eq!(outcome.carried, vec![direct.to_owned()]);
         assert!(outcome.held.is_empty(), "no owner, so this is plain grace");
 
@@ -2229,6 +2328,7 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
         let outcome = grace.carry_forward(
             &mut later,
             &current,
+            &published,
             now + Duration::from_secs(3601),
             Duration::from_secs(3600),
         );
@@ -2255,26 +2355,40 @@ wiki.hr-home.xyz lan=10.43.0.100 mv=None cf=Skip wan=Skip ttl=300 iv=300 managed
     fn a_recovered_direct_record_restarts_its_grace_window() {
         let (current, _ir, _svc) = macvlan_route_state(true);
         let direct = "hass-direct.hr-home.xyz";
+        let published = published_from(&current);
         let now = Instant::now();
         let mut grace = DirectGrace::default();
 
-        // Missing once: window opens.
-        let mut missing = current.clone();
-        missing.remove(direct);
-        let outcome = grace.carry_forward(&mut missing, &current, now, Duration::from_secs(3600));
+        // Route gone: the window opens at `now`.
+        let mut gone = DnsState::default();
+        let outcome = grace.carry_forward(
+            &mut gone,
+            &current,
+            &published,
+            now,
+            Duration::from_secs(3600),
+        );
         assert_eq!(outcome.carried, vec![direct.to_owned()]);
 
-        // Discovery produces it again: history is forgotten...
+        // Discovery produces it again (the pod is back) two hours later, so the
+        // stale window is forgotten even though it is long closed.
         let mut recovered = current.clone();
-        grace.carry_forward(&mut recovered, &current, now, Duration::from_secs(3600));
-
-        // ...so the next loss gets a full window rather than the stale one.
-        let mut missing_again = current.clone();
-        missing_again.remove(direct);
         let outcome = grace.carry_forward(
-            &mut missing_again,
+            &mut recovered,
             &current,
+            &published,
             now + Duration::from_secs(7200),
+            Duration::from_secs(3600),
+        );
+        assert!(outcome.carried.is_empty());
+
+        // The route is deleted again: the window restarts here, not at `now`.
+        let mut gone_again = DnsState::default();
+        let outcome = grace.carry_forward(
+            &mut gone_again,
+            &current,
+            &published,
+            now + Duration::from_secs(7201),
             Duration::from_secs(3600),
         );
         assert_eq!(outcome.carried, vec![direct.to_owned()]);

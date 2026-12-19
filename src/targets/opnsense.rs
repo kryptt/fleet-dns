@@ -479,10 +479,19 @@ struct UuidResponse {
     uuid: Option<String>,
 }
 
-/// Response from savepoint: `{"revision":"..."}`.
+/// Response from the firewall `apply` endpoints.
+///
+/// OPNsense answers `{"status":"OK"}` on success and an empty or error-carrying
+/// status when the backend reload fails. `result` is accepted as an alias for
+/// the same field.
 #[derive(Debug, Deserialize)]
-struct SavepointResponse {
-    revision: Option<String>,
+struct ApplyResponse {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default, rename = "errorMessage")]
+    error_message: Option<String>,
 }
 
 /// Response from /api/interfaces/overview/interfaces_info.
@@ -497,6 +506,48 @@ struct InterfaceOverview {
     identifier: String,
     #[serde(default)]
     addr4: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Firewall apply response validation (pure, testable)
+// ---------------------------------------------------------------------------
+
+/// Validate the body of a firewall `apply` response.
+///
+/// OPNsense returns `{"status":"OK"}` when configd reloaded the ruleset. When
+/// the backend fails or times out, `Backend::configdRun` returns an empty
+/// string, which surfaces as an empty `status`; an upstream error arrives as
+/// `errorMessage` or a status mentioning error/failure. Every one of those is
+/// a failure — the caller must not treat a reload that did not report success
+/// as applied.
+fn check_apply_response(context: &str, body: &str) -> Result<(), Error> {
+    let parsed: ApplyResponse = serde_json::from_str(body)
+        .map_err(|e| Error::OpnSense(format!("{context} returned non-JSON response: {e}")))?;
+
+    if let Some(message) = parsed.error_message.as_deref()
+        && !message.trim().is_empty()
+    {
+        return Err(Error::OpnSense(format!("{context} failed: {message}")));
+    }
+
+    let status = parsed
+        .status
+        .or(parsed.result)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+
+    if status.is_empty() {
+        return Err(Error::OpnSense(format!(
+            "{context} gave no backend status (reload failed or timed out)"
+        )));
+    }
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("error") || lower.contains("fail") {
+        return Err(Error::OpnSense(format!("{context} failed: {status}")));
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,38 +1690,39 @@ impl OpnSenseClient {
         .await
     }
 
-    /// Create a firewall savepoint for atomic apply with rollback.
-    pub async fn firewall_savepoint(&self) -> Result<String, Error> {
-        let parsed: SavepointResponse = self
-            .post_json(
-                "/api/firewall/d_nat/savepoint",
-                &serde_json::json!({}),
-                "firewall savepoint",
-            )
-            .await?;
-        parsed
-            .revision
-            .ok_or_else(|| Error::OpnSense("savepoint response missing revision".to_owned()))
+    /// POST an empty JSON body to a firewall `apply` endpoint and require the
+    /// router to confirm the reload.
+    ///
+    /// OPNsense 26.7 removed the firewall savepoint API
+    /// (`savepoint`/`revert`/`cancelRollback` and the `apply` rollback revision
+    /// — opnsense/core#10235, #10411). A plain `apply` is the only supported
+    /// path and works on both pre- and post-26.7 routers: the inherited
+    /// `FilterBaseController::applyAction` has always accepted an empty body.
+    ///
+    /// The reload is fail-closed: a non-2xx status, an explicit `errorMessage`,
+    /// an empty backend status, or a status mentioning error/failure is an
+    /// error. `configdRun` answers an empty string when the backend fails or
+    /// times out, so the body — not just the HTTP status — decides.
+    async fn apply_endpoint(&self, path: &str, context: &str) -> Result<(), Error> {
+        let resp = self.post(path).json(&serde_json::json!({})).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(Error::OpnSense(format!("{context} returned {status}")));
+        }
+        let body = resp.text().await?;
+        check_apply_response(context, &body)
     }
 
-    /// Apply pending firewall changes.
+    /// Apply pending firewall and NAT changes.
+    ///
+    /// Both controllers are applied: DNAT and filter rules are staged in the
+    /// same pass, and each controller's `apply` reloads the ruleset from the
+    /// staged configuration.
     pub async fn firewall_apply(&self) -> Result<(), Error> {
-        self.post_json_ok(
-            "/api/firewall/d_nat/apply",
-            &serde_json::json!({}),
-            "firewall apply",
-        )
-        .await
-    }
-
-    /// Cancel rollback (confirm the savepoint), making changes permanent.
-    pub async fn cancel_rollback(&self, savepoint: &str) -> Result<(), Error> {
-        self.post_json_ok(
-            &format!("/api/firewall/d_nat/cancel_rollback/{savepoint}"),
-            &serde_json::json!({}),
-            &format!("cancel_rollback({savepoint})"),
-        )
-        .await
+        self.apply_endpoint("/api/firewall/filter/apply", "firewall filter apply")
+            .await?;
+        self.apply_endpoint("/api/firewall/d_nat/apply", "firewall d_nat apply")
+            .await
     }
 
     /// Retrieve the WAN IP address from OPNsense interfaces overview.
@@ -1710,9 +1762,9 @@ impl OpnSenseClient {
 
     /// Reconcile NAT (DNAT + filter) rules for entries with WAN-exposed ports.
     ///
-    /// Creates paired DNAT and filter rules for each desired port forward.
-    /// Uses firewall savepoints for atomic apply with automatic rollback on
-    /// verification failure.
+    /// Creates paired DNAT and filter rules for each desired port forward,
+    /// applies them with a plain reload, and verifies they exist afterwards.
+    /// Fails closed on any apply or verification error.
     pub async fn reconcile_nat(
         &self,
         entries: &[DnsEntry],
@@ -1908,13 +1960,13 @@ impl OpnSenseClient {
             }
         }
 
-        // Apply firewall changes atomically with savepoint rollback protection.
+        // Apply firewall changes with a plain reload. OPNsense 26.7 removed
+        // savepoint/rollback (opnsense/core#10411), so there is no savepoint
+        // to arm or confirm: fail closed if the router does not confirm the
+        // reload or the rules are not visible afterwards.
         let mutated = stats.created > 0 || stats.deleted > 0;
 
         if mutated && !dry_run {
-            let savepoint = self.firewall_savepoint().await?;
-            info!(revision = %savepoint, "firewall savepoint created");
-
             self.firewall_apply().await?;
             info!("firewall changes applied");
 
@@ -1929,14 +1981,8 @@ impl OpnSenseClient {
                 .iter()
                 .all(|m| verify_filter.iter().any(|r| r.description == *m));
 
-            if dnat_ok && filter_ok {
-                self.cancel_rollback(&savepoint).await?;
-                info!(revision = %savepoint, "firewall savepoint confirmed");
-            } else {
-                warn!(
-                    revision = %savepoint,
-                    "firewall verification failed; savepoint will auto-revert"
-                );
+            if !(dnat_ok && filter_ok) {
+                warn!("firewall rule verification failed after apply");
                 return Err(Error::OpnSense(
                     "firewall rule verification failed after apply".to_owned(),
                 ));
@@ -1964,6 +2010,9 @@ impl OpnSenseClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Json;
+    use axum::extract::{OriginalUri, State};
+    use axum::http::StatusCode;
 
     #[test]
     fn split_hostname_subdomain() {
@@ -2445,5 +2494,251 @@ mod tests {
         );
         // A payload without a port is returned unchanged rather than truncated.
         assert_eq!(nat_marker_hostname("plex.hr-home.xyz"), "plex.hr-home.xyz");
+    }
+
+    // -----------------------------------------------------------------------
+    // Firewall apply: no savepoint API, plain apply on both controllers,
+    // fail-closed on a real reload or verification failure.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn apply_response_accepts_ok_in_any_case() {
+        assert!(check_apply_response("apply", r#"{"status":"OK\n"}"#).is_ok());
+        assert!(check_apply_response("apply", r#"{"status":"ok"}"#).is_ok());
+        assert!(check_apply_response("apply", r#"{"result":"OK"}"#).is_ok());
+    }
+
+    #[test]
+    fn apply_response_rejects_backend_failures() {
+        // configdRun answers an empty string when the backend fails/times out.
+        assert!(check_apply_response("apply", r#"{"status":""}"#).is_err());
+        assert!(check_apply_response("apply", r#"{"status":"\n"}"#).is_err());
+        assert!(check_apply_response("apply", r#"{"status":"Error reloading filter"}"#).is_err());
+        assert!(check_apply_response("apply", r#"{"status":"reload failed"}"#).is_err());
+        assert!(check_apply_response("apply", r#"{"errorMessage":"Endpoint not found"}"#).is_err());
+        assert!(check_apply_response("apply", "not json").is_err());
+    }
+
+    #[derive(Default)]
+    struct MockFirewall {
+        requests: Vec<String>,
+        dnat_rows: Vec<serde_json::Value>,
+        filter_rows: Vec<serde_json::Value>,
+        apply_status: Option<u16>,
+        apply_body: Option<serde_json::Value>,
+        hide_created_rules: bool,
+    }
+
+    #[derive(Clone)]
+    struct MockState(std::sync::Arc<std::sync::Mutex<MockFirewall>>);
+
+    async fn mock_search_dnat(State(s): State<MockState>) -> Json<serde_json::Value> {
+        let mut g = s.0.lock().unwrap();
+        g.requests
+            .push("/api/firewall/d_nat/search_rule".to_owned());
+        Json(serde_json::json!({ "rows": g.dnat_rows.clone() }))
+    }
+
+    async fn mock_search_filter(State(s): State<MockState>) -> Json<serde_json::Value> {
+        let mut g = s.0.lock().unwrap();
+        g.requests
+            .push("/api/firewall/filter/search_rule".to_owned());
+        Json(serde_json::json!({ "rows": g.filter_rows.clone() }))
+    }
+
+    async fn mock_add_dnat(
+        State(s): State<MockState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let mut g = s.0.lock().unwrap();
+        g.requests.push("/api/firewall/d_nat/add_rule".to_owned());
+        let descr = body["rule"]["descr"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let uuid = format!("dnat-{}", g.dnat_rows.len() + 1);
+        if !g.hide_created_rules {
+            g.dnat_rows.push(serde_json::json!({
+                "uuid": uuid,
+                "descr": descr,
+                "target": "192.168.2.51",
+                "local-port": "32400",
+            }));
+        }
+        Json(serde_json::json!({ "uuid": uuid }))
+    }
+
+    async fn mock_add_filter(
+        State(s): State<MockState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let mut g = s.0.lock().unwrap();
+        g.requests.push("/api/firewall/filter/add_rule".to_owned());
+        let description = body["rule"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let uuid = format!("filter-{}", g.filter_rows.len() + 1);
+        if !g.hide_created_rules {
+            g.filter_rows.push(serde_json::json!({
+                "uuid": uuid,
+                "description": description,
+            }));
+        }
+        Json(serde_json::json!({ "uuid": uuid }))
+    }
+
+    async fn mock_del_rule(State(s): State<MockState>) -> Json<serde_json::Value> {
+        let mut g = s.0.lock().unwrap();
+        g.requests.push("/api/firewall/del_rule".to_owned());
+        Json(serde_json::json!({ "result": "ok" }))
+    }
+
+    async fn mock_apply(
+        State(s): State<MockState>,
+        OriginalUri(uri): OriginalUri,
+        Json(_body): Json<serde_json::Value>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let mut g = s.0.lock().unwrap();
+        g.requests.push(uri.path().to_owned());
+        let status = StatusCode::from_u16(g.apply_status.unwrap_or(200)).unwrap_or(StatusCode::OK);
+        let body = g
+            .apply_body
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({ "status": "OK\n" }));
+        (status, Json(body))
+    }
+
+    async fn start_mock_firewall(
+        state: MockFirewall,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<MockFirewall>>) {
+        use axum::routing::post;
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let app = axum::Router::new()
+            .route("/api/firewall/d_nat/search_rule", post(mock_search_dnat))
+            .route("/api/firewall/filter/search_rule", post(mock_search_filter))
+            .route("/api/firewall/d_nat/add_rule", post(mock_add_dnat))
+            .route("/api/firewall/filter/add_rule", post(mock_add_filter))
+            .route("/api/firewall/d_nat/del_rule/{uuid}", post(mock_del_rule))
+            .route("/api/firewall/filter/del_rule/{uuid}", post(mock_del_rule))
+            .route("/api/firewall/filter/apply", post(mock_apply))
+            .route("/api/firewall/d_nat/apply", post(mock_apply))
+            .with_state(MockState(shared.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), shared)
+    }
+
+    fn plex_wan_entry() -> DnsEntry {
+        use crate::state::{CloudflareMode, PortForward};
+        DnsEntry {
+            hostname: "plex.hr-home.xyz".to_owned(),
+            org: "hr-home".to_owned(),
+            lan_ip: "192.168.2.51".parse().unwrap(),
+            macvlan_ip: Some("192.168.2.51".parse().unwrap()),
+            cloudflare_mode: CloudflareMode::Proxied,
+            wan_expose: WanExpose::Expose {
+                ports: vec![PortForward {
+                    port: 32400,
+                    protocol: Protocol::Tcp,
+                }],
+            },
+            dns_ttl: std::time::Duration::from_secs(300),
+            reconcile_interval: std::time::Duration::from_secs(300),
+            managed: true,
+            source: "test".to_owned(),
+            unbound_alias_target: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn nat_reconcile_uses_plain_apply_and_never_savepoints() {
+        let (url, shared) = start_mock_firewall(MockFirewall::default()).await;
+        let client = OpnSenseClient::new(&url, "key", "secret").unwrap();
+
+        let stats = client
+            .reconcile_nat(&[plex_wan_entry()], &UnresolvedZones::default(), false)
+            .await
+            .expect("reconcile with plain apply must succeed");
+
+        assert_eq!(stats.created, 1);
+        let requests = shared.lock().unwrap().requests.clone();
+        assert!(
+            requests.contains(&"/api/firewall/filter/apply".to_owned()),
+            "filter apply missing: {requests:?}"
+        );
+        assert!(
+            requests.contains(&"/api/firewall/d_nat/apply".to_owned()),
+            "d_nat apply missing: {requests:?}"
+        );
+        for path in &requests {
+            assert!(
+                !path.contains("savepoint")
+                    && !path.contains("revert")
+                    && !path.contains("cancel_rollback")
+                    && !path.contains("cancelRollback"),
+                "removed savepoint API was called: {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nat_reconcile_fails_closed_on_apply_http_error() {
+        let (url, _shared) = start_mock_firewall(MockFirewall {
+            apply_status: Some(500),
+            ..MockFirewall::default()
+        })
+        .await;
+        let client = OpnSenseClient::new(&url, "key", "secret").unwrap();
+
+        let err = client
+            .reconcile_nat(&[plex_wan_entry()], &UnresolvedZones::default(), false)
+            .await
+            .expect_err("HTTP 500 from apply must fail the pass");
+        assert!(
+            format!("{err}").contains("returned 500"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nat_reconcile_fails_closed_on_backend_apply_error() {
+        let (url, _shared) = start_mock_firewall(MockFirewall {
+            apply_body: Some(serde_json::json!({ "status": "Error reloading filter" })),
+            ..MockFirewall::default()
+        })
+        .await;
+        let client = OpnSenseClient::new(&url, "key", "secret").unwrap();
+
+        let err = client
+            .reconcile_nat(&[plex_wan_entry()], &UnresolvedZones::default(), false)
+            .await
+            .expect_err("a failed backend reload must fail the pass");
+        assert!(
+            format!("{err}").contains("failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nat_reconcile_fails_closed_when_verification_misses_rules() {
+        let (url, _shared) = start_mock_firewall(MockFirewall {
+            hide_created_rules: true,
+            ..MockFirewall::default()
+        })
+        .await;
+        let client = OpnSenseClient::new(&url, "key", "secret").unwrap();
+
+        let err = client
+            .reconcile_nat(&[plex_wan_entry()], &UnresolvedZones::default(), false)
+            .await
+            .expect_err("missing rules after apply must fail the pass");
+        assert!(
+            format!("{err}").contains("verification failed"),
+            "unexpected error: {err}"
+        );
     }
 }

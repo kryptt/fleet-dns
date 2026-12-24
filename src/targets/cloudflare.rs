@@ -129,7 +129,9 @@ impl CloudflareClient {
         headers.insert(AUTHORIZATION, auth_value);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        let client = Client::builder().default_headers(headers).build()?;
+        let client = super::http_client_builder(Duration::from_secs(30))
+            .default_headers(headers)
+            .build()?;
 
         Ok(Self {
             client,
@@ -515,6 +517,14 @@ fn test_entry(hostname: &str, managed: bool, mode: CloudflareMode) -> DnsEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn calls_are_bounded() {
+        use crate::targets::tests::{assert_gives_up, silent_server};
+        let mut client = CloudflareClient::new("t").unwrap();
+        client.base_url = format!("http://{}", silent_server().await);
+        assert_gives_up(client.find_zone_id("x.test")).await;
+    }
 
     #[test]
     fn workers_managed_error_is_recognised() {

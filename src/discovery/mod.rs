@@ -4,17 +4,31 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
+use kube::client::ClientBuilder;
 use kube::runtime::WatchStreamExt;
 use kube::runtime::reflector::{self, Lookup, Store};
 use kube::runtime::watcher;
-use kube::{Api, Client};
+use kube::{Api, Client, Config};
 use serde::Deserialize;
+use tower::timeout::TimeoutLayer;
 use tracing::{error, warn};
 
 use crate::error::Error;
 
 /// How often [`wait_until_synced`] reports a store that is still not listed.
 const SYNC_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Client for one-shot Kubernetes requests, which must answer within 30 s.
+///
+/// Not for watchers: they are silent for up to 290 s by design, so kube's
+/// default client allows 295 s. On a dead pooled connection that default
+/// stalled the reconcile loop for four to five minutes.
+pub fn request_client(mut config: Config) -> kube::Result<Client> {
+    config.connect_timeout = Some(Duration::from_secs(10));
+    Ok(ClientBuilder::try_from(config)?
+        .with_layer(&TimeoutLayer::new(Duration::from_secs(30)))
+        .build())
+}
 
 /// Start a reflector that watches all resources of type `T` cluster-wide.
 ///

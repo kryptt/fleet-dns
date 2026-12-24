@@ -82,10 +82,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 4. Create kube client.
-    let kube_client = kube::Client::try_default().await?;
+    let kube_config = kube::Config::infer().await?;
+    let kube_client = kube::Client::try_from(kube_config.clone())?; // watchers
+    let request_client = discovery::request_client(kube_config)?;
 
     // 5. Verify coredns-custom ConfigMap exists.
-    verify_coredns_configmap(kube_client.clone()).await?;
+    verify_coredns_configmap(request_client.clone()).await?;
 
     // 6. Create metrics registry.
     let mut registry = Registry::default();
@@ -166,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(fleet_dns::mail::MailReconciler::new(
                 mail_config,
                 store,
-                kube_client.clone(),
+                request_client.clone(),
                 dry_run,
             ))
         }
@@ -180,7 +182,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reconciler = Arc::new(Reconciler::new(
         config,
-        kube_client,
+        request_client,
         cloudflare,
         opnsense,
         zitadel,

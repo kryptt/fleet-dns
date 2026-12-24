@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
+use std::time::Duration;
 
 use base64::Engine;
 use k8s_openapi::ByteString;
@@ -29,6 +30,9 @@ use tracing::{info, warn};
 use crate::config::read_secret;
 use crate::crd::{MailAccount, MailAccountStatus};
 use crate::error::Error;
+
+/// Limit for one pass over the directory and the MailAccount statuses.
+const PASS_TIMEOUT: Duration = Duration::from_secs(120);
 
 const MARKER: &str = "fleet-dns MailAccount ";
 const FIELD_MANAGER: &str = "fleet-dns";
@@ -171,7 +175,14 @@ impl MailReconciler {
             info!("[dry-run] skipping MailAccount reconciliation");
             return Ok(());
         }
+        // ldap3 has no timeouts by default. Entries are deleted only after a
+        // complete directory read, so stopping anywhere is safe.
+        tokio::time::timeout(PASS_TIMEOUT, self.reconcile_accounts())
+            .await
+            .map_err(|_| Error::Mail(format!("pass not finished after {PASS_TIMEOUT:?}")))?
+    }
 
+    async fn reconcile_accounts(&self) -> Result<(), Error> {
         let mut ldap = self.connect().await?;
         let managed = self.managed_entries(&mut ldap).await?;
 
@@ -495,6 +506,29 @@ fn random_password() -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_directory_does_not_stall_the_pass() {
+        use crate::targets::tests::{assert_gives_up, silent_server};
+        use kube::runtime::{reflector::store::Writer, watcher::Event};
+        let addr = silent_server().await;
+        let mut accounts = Writer::<MailAccount>::default();
+        accounts.apply_watcher_event(&Event::Init);
+        accounts.apply_watcher_event(&Event::InitDone);
+        let kube = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let cfg = MailConfig {
+            domains: BTreeMap::new(),
+            ldap_url: format!("ldap://{addr}"),
+            bind_dn: String::new(),
+            bind_password: String::new(),
+            base_dn: String::new(),
+            bots_dn: String::new(),
+            tls_insecure: true,
+        };
+        let kube = Client::try_from(kube).unwrap();
+        let mail = MailReconciler::new(cfg, accounts.as_reader(), kube, false);
+        assert_gives_up(mail.run_once()).await;
+    }
 
     #[test]
     fn local_parts() {

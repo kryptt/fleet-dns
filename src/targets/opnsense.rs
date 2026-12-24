@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::time::Duration;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -718,7 +719,8 @@ impl OpnSenseClient {
     /// Create a client with HTTP Basic Auth and TLS verification disabled
     /// (OPNsense typically uses a self-signed certificate).
     pub fn new(base_url: &str, api_key: &str, api_secret: &str) -> Result<Self, Error> {
-        let client = Client::builder()
+        // Long, because `reconfigure` answers only after the daemon restarted.
+        let client = super::http_client_builder(Duration::from_secs(120))
             .danger_accept_invalid_certs(true)
             .build()
             .map_err(Error::Reqwest)?;

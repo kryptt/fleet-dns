@@ -235,7 +235,7 @@ impl ZitadelClient {
         let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(private_key_pem.as_bytes())
             .map_err(|e| Error::Zitadel(format!("failed to parse RSA private key: {e}")))?;
 
-        let client = Client::builder()
+        let client = super::http_client_builder(Duration::from_secs(30))
             .danger_accept_invalid_certs(true)
             .build()
             .map_err(Error::Reqwest)?;

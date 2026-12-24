@@ -57,8 +57,9 @@ pub struct Reconciler {
     kube_client: Client,
     metrics: Metrics,
     current_state: Mutex<DnsState>,
-    /// CRD specs the targets last accepted (see [`spec_fingerprint`]).
-    applied_specs: Mutex<BTreeSet<String>>,
+    /// CRD specs the targets last accepted (see [`spec_fingerprint`]). `None`
+    /// until a pass succeeds on every target, and again after one that did not.
+    applied_specs: Mutex<Option<BTreeSet<String>>>,
     wan_ip: Mutex<Option<IpAddr>>,
     /// Coalesced Unbound activation: record writes land immediately, but the
     /// `reconfigure` that restarts the daemon waits for the stream to go quiet
@@ -108,7 +109,7 @@ impl Reconciler {
             kube_client,
             metrics,
             current_state: Mutex::new(DnsState::new()),
-            applied_specs: Mutex::new(BTreeSet::new()),
+            applied_specs: Mutex::new(None),
             wan_ip: Mutex::new(None),
             unbound_apply,
             unbound_apply_gate: tokio::sync::Mutex::new(()),
@@ -223,18 +224,9 @@ impl Reconciler {
         all_entries: &[DnsEntry],
         unresolved: &UnresolvedZones,
     ) -> Result<(), Error> {
-        let published = match self.opnsense.published_records().await {
-            Ok(published) => published,
-            Err(e) => {
-                // The Unbound target re-reads the same two endpoints and fails
-                // closed on its own, deleting nothing this pass.
-                warn!(
-                    error = %e,
-                    "cannot read the records the router publishes; deletions this pass are limited to the cached view"
-                );
-                return Ok(());
-            }
-        };
+        // Unreadable is not empty: without this list the deletions cannot be
+        // counted, and the target's own read of it may well succeed.
+        let published = self.opnsense.published_records().await?;
 
         if published.is_empty() {
             return Ok(());
@@ -561,19 +553,7 @@ impl Reconciler {
         //     the cache above is empty on every pod start and the deletion runs
         //     in the targets against the router, so a cache-only view deleted
         //     every sleeping workload's name on the first pass after a deploy.
-        let published_overrides = match self.opnsense.published_override_ips().await {
-            Ok(rows) => rows,
-            Err(e) => {
-                // The Unbound target re-reads the same endpoint and fails
-                // closed on its own (it deletes nothing), so nothing expires
-                // here either — the grace window is simply not advanced.
-                warn!(
-                    error = %e,
-                    "cannot read the records the router publishes; -direct records are held on the cached view only this pass"
-                );
-                Vec::new()
-            }
-        };
+        let published_overrides = self.opnsense.published_override_ips().await?;
         let direct = Self::lock_or_recover(&self.direct_grace).carry_forward(
             &mut desired,
             &current,
@@ -675,7 +655,7 @@ impl Reconciler {
 
         // The DNS diff cannot see a spec edit that leaves every record as it
         // was: a reservation's MAC, the DHCP range, a CoreDNS fragment.
-        let specs_changed = *Self::lock_or_recover(&self.applied_specs) != specs;
+        let specs_changed = Self::lock_or_recover(&self.applied_specs).as_ref() != Some(&specs);
 
         if !has_changes && !specs_changed {
             return Ok(());
@@ -705,8 +685,8 @@ impl Reconciler {
         // 6. Reconcile targets.
         //    NAT failure prevents Cloudflare, but Unbound and CoreDNS always run.
         let mut nat_ok = true;
-        // Cleared when CoreDNS or Dnsmasq fails, so the next pass retries.
-        let mut specs_applied = true;
+        // Cleared when any target fails, so the next pass retries.
+        let mut all_applied = true;
 
         // -- NAT (external, managed-only entries with WAN expose) --
         let nat_result = self
@@ -715,6 +695,7 @@ impl Reconciler {
             .await;
         if nat_result.is_err() {
             nat_ok = false;
+            all_applied = false;
         }
         self.record_held("nat", &nat_result);
         self.record_target_result("nat", "opnsense_nat", &nat_result, true);
@@ -729,6 +710,7 @@ impl Reconciler {
         let unbound_mutated = unbound_result
             .as_ref()
             .is_ok_and(|stats| stats.created > 0 || stats.updated > 0 || stats.deleted > 0);
+        all_applied &= unbound_result.is_ok();
         self.record_held("unbound", &unbound_result);
         self.record_target_result("unbound", "opnsense_unbound", &unbound_result, false);
         if unbound_mutated && !self.config.dry_run {
@@ -750,7 +732,7 @@ impl Reconciler {
             )
             .await
             {
-                specs_applied = false;
+                all_applied = false;
                 warn!(error = %e, "CoreDNS reconciliation failed");
                 self.metrics
                     .errors_total
@@ -765,7 +747,7 @@ impl Reconciler {
         } else {
             // The published ConfigMap could not be read, so the render cannot be
             // proven not to drop an unresolved zone: leave it alone this pass.
-            specs_applied = false;
+            all_applied = false;
             self.metrics
                 .errors_total
                 .get_or_create(&error_label("coredns"))
@@ -789,6 +771,7 @@ impl Reconciler {
                     .cloudflare
                     .reconcile(org, &org_entries, wan_ip, self.config.dry_run)
                     .await;
+                all_applied &= cf_result.is_ok();
                 self.record_target_result("cloudflare", "cloudflare", &cf_result, false);
             }
         }
@@ -824,7 +807,7 @@ impl Reconciler {
         if matches!(dnsmasq_result, Err(Error::Policy(_))) {
             self.metrics.mass_delete_refused_total.inc();
         }
-        specs_applied &= dnsmasq_result.is_ok();
+        all_applied &= dnsmasq_result.is_ok();
         self.record_target_result("dnsmasq", "dnsmasq_hosts", &dnsmasq_result, true);
 
         if let Some(dhcp_config) = dhcp_configs.first() {
@@ -859,7 +842,7 @@ impl Reconciler {
                     )
                     .await;
                 if let Err(e) = range_result {
-                    specs_applied = false;
+                    all_applied = false;
                     warn!(error = %e, "Dnsmasq range reconciliation failed");
                     self.metrics
                         .errors_total
@@ -868,7 +851,7 @@ impl Reconciler {
                 }
             } else {
                 // The default organization's zone would replace the right one.
-                specs_applied = false;
+                all_applied = false;
                 warn!(org = ?dhcp_config.spec.org, "DhcpConfig organization not resolved; range left as it is");
             }
 
@@ -892,8 +875,10 @@ impl Reconciler {
 
         // 7. Update cached current state.
         *self.lock_state() = desired;
-        if specs_applied && unresolved.is_empty() {
-            *Self::lock_or_recover(&self.applied_specs) = specs;
+        if !all_applied {
+            *Self::lock_or_recover(&self.applied_specs) = None;
+        } else if unresolved.is_empty() {
+            *Self::lock_or_recover(&self.applied_specs) = Some(specs);
         }
 
         Ok(())
@@ -1562,6 +1547,9 @@ mod pass_tests {
         range: Option<Value>,
         reject_range: bool,
         set_range_calls: usize,
+        override_reads: usize,
+        /// Which read of the host overrides fails, counted from 1.
+        fail_override_read: usize,
     }
 
     fn respond(fake: &Mutex<Fake>, path: &str, body: &str) -> (StatusCode, Json<Value>) {
@@ -1582,6 +1570,13 @@ mod pass_tests {
                     .chain(extra)
                     .collect();
                 json!({ "rows": rows })
+            }
+            "/api/unbound/settings/search_host_override" => {
+                fake.override_reads += 1;
+                if fake.override_reads == fake.fail_override_read {
+                    return (StatusCode::GATEWAY_TIMEOUT, Json(json!({})));
+                }
+                json!({"rows": []})
             }
             "/api/dnsmasq/settings/searchRange" => {
                 json!({"rows": fake.range.iter().collect::<Vec<_>>()})
@@ -1786,6 +1781,46 @@ mod pass_tests {
             h.fake.lock().unwrap().deleted_leases,
             ["/api/dnsmasq/settings/delHost/lease-1"]
         );
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_router_read_is_a_failure_not_an_empty_answer() {
+        let mut h = harness().await;
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("bb")));
+        let applies = |h: &Harness| h.fake.lock().unwrap().configmap_applies;
+        let fail_read = |h: &Harness, n: usize| {
+            let mut fake = h.fake.lock().unwrap();
+            fake.override_reads = 0;
+            fake.fail_override_read = n;
+        };
+
+        // The -direct grace window, then the deletion guard.
+        for read in [1, 2] {
+            fail_read(&h, read);
+            assert!(h.reconciler.run_once().await.is_err(), "read {read}");
+            assert_eq!(h.fake.lock().unwrap().set_host_calls, 0);
+            assert_eq!(applies(&h), 0);
+        }
+
+        // The Unbound target itself: the others go on, and the pass is retried.
+        fail_read(&h, 3);
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(applies(&h), 1);
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(applies(&h), 2, "a failed target must be retried");
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(applies(&h), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kubernetes_requests_are_bounded() {
+        use crate::targets::tests::{assert_gives_up, silent_server};
+        let url = format!("http://{}", silent_server().await);
+        let config = kube::Config::new(url.parse().unwrap());
+        let client = crate::discovery::request_client(config).unwrap();
+        assert_gives_up(client.apiserver_version()).await;
     }
 
     #[tokio::test]

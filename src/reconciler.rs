@@ -844,29 +844,32 @@ impl Reconciler {
                 self.metrics
                     .ip_conflicts_total
                     .inc_by(conflicts.len() as u64);
-            } else {
-                let range_org = orgs
-                    .resolve(dhcp_config.spec.org.as_deref())
-                    .unwrap_or_else(|| orgs.default_org());
-                match self
+            } else if let Some(range_org) = orgs.resolve(dhcp_config.spec.org.as_deref()) {
+                if specs_changed {
+                    warn!(
+                        "DhcpConfig gateway and dns_servers are not written to the router; set them as DHCP options in OPNsense"
+                    );
+                }
+                let range_result = self
                     .opnsense
                     .reconcile_dnsmasq_range(
                         &dhcp_config.spec,
                         &range_org.zone,
                         self.config.dry_run,
                     )
-                    .await
-                {
-                    Ok(_stats) => {}
-                    Err(e) => {
-                        specs_applied = false;
-                        warn!(error = %e, "Dnsmasq range reconciliation failed");
-                        self.metrics
-                            .errors_total
-                            .get_or_create(&error_label("dnsmasq_range"))
-                            .inc();
-                    }
+                    .await;
+                if let Err(e) = range_result {
+                    specs_applied = false;
+                    warn!(error = %e, "Dnsmasq range reconciliation failed");
+                    self.metrics
+                        .errors_total
+                        .get_or_create(&error_label("dnsmasq_range"))
+                        .inc();
                 }
+            } else {
+                // The default organization's zone would replace the right one.
+                specs_applied = false;
+                warn!(org = ?dhcp_config.spec.org, "DhcpConfig organization not resolved; range left as it is");
             }
 
             // Update pool size metric (range_end - range_start + 1).
@@ -1555,6 +1558,10 @@ mod pass_tests {
         set_host_calls: usize,
         configmap_applies: usize,
         deleted_leases: Vec<String>,
+        /// The managed DHCP range as the router returns it.
+        range: Option<Value>,
+        reject_range: bool,
+        set_range_calls: usize,
     }
 
     fn respond(fake: &Mutex<Fake>, path: &str, body: &str) -> (StatusCode, Json<Value>) {
@@ -1575,6 +1582,19 @@ mod pass_tests {
                     .chain(extra)
                     .collect();
                 json!({ "rows": rows })
+            }
+            "/api/dnsmasq/settings/searchRange" => {
+                json!({"rows": fake.range.iter().collect::<Vec<_>>()})
+            }
+            "/api/dnsmasq/settings/setRange/r1" => {
+                fake.set_range_calls += 1;
+                if fake.reject_range {
+                    return (StatusCode::OK, Json(json!({"result": "failed"})));
+                }
+                let sent: Value = serde_json::from_str(body).unwrap();
+                fake.range = Some(sent["range"].clone());
+                fake.range.as_mut().unwrap()["uuid"] = json!("r1");
+                json!({"result": "saved"})
             }
             _ if path.starts_with("/api/dnsmasq/settings/delHost/") => {
                 fake.deleted_leases.push(path.to_owned());
@@ -1671,6 +1691,7 @@ mod pass_tests {
         /// Not listed yet: each test decides when it is.
         reservations: Writer<DhcpReservation>,
         policies: Writer<CoreDnsPolicy>,
+        dhcp_configs: Writer<DhcpConfig>,
         orgs: Writer<Organization>,
     }
 
@@ -1690,6 +1711,7 @@ mod pass_tests {
         pods.apply_watcher_event(&Event::Apply(traefik));
         let reservations = Writer::<DhcpReservation>::default();
         let policies = synced::<CoreDnsPolicy>();
+        let dhcp_configs = synced::<DhcpConfig>();
         let orgs = synced::<Organization>();
 
         let kube = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
@@ -1703,7 +1725,7 @@ mod pass_tests {
             synced().as_reader(),
             pods.as_reader(),
             synced().as_reader(),
-            synced().as_reader(),
+            dhcp_configs.as_reader(),
             reservations.as_reader(),
             policies.as_reader(),
             None,
@@ -1714,6 +1736,7 @@ mod pass_tests {
             reconciler,
             reservations,
             policies,
+            dhcp_configs,
             orgs,
         }
     }
@@ -1765,6 +1788,58 @@ mod pass_tests {
         );
     }
 
+    #[tokio::test]
+    async fn dhcp_config_edits_reach_the_router_once() {
+        let mut h = harness().await;
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("aa")));
+        let dhcp_config = |lease_time: u32, org: Option<&str>| {
+            let spec = serde_json::from_value(json!({
+                "org": org, "range_start": "192.168.2.110", "range_end": "192.168.2.245",
+                "gateway": "192.168.2.254", "dns_servers": ["192.168.2.254"],
+                "lease_time": lease_time, "reserved_ranges": [],
+            }))
+            .unwrap();
+            Event::Apply(DhcpConfig::new("lan", spec))
+        };
+        h.fake.lock().unwrap().range = Some(json!({
+            "uuid": "r1", "start_addr": "192.168.2.110", "end_addr": "192.168.2.245",
+            "lease_time": "86400", "domain": "hr-home.xyz", "description": "[fleet-dns:dhcp-range]",
+        }));
+        let set_calls = |h: &Harness| h.fake.lock().unwrap().set_range_calls;
+
+        h.dhcp_configs
+            .apply_watcher_event(&dhcp_config(86400, None));
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 0, "an identical range must not be rewritten");
+
+        // A rejected value is a failure, which the next pass retries.
+        h.dhcp_configs.apply_watcher_event(&dhcp_config(7200, None));
+        h.fake.lock().unwrap().reject_range = true;
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 1, "lease_time edit ignored");
+        h.fake.lock().unwrap().reject_range = false;
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 2, "rejected edit forgotten");
+        assert_eq!(
+            h.fake.lock().unwrap().range.as_ref().unwrap()["lease_time"],
+            "7200"
+        );
+
+        // The target runs again for another edit, and finds nothing to write.
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("bb")));
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 2);
+
+        // An unknown organization must not advertise the default zone instead.
+        h.dhcp_configs
+            .apply_watcher_event(&dhcp_config(3600, Some("unknown")));
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 2);
+    }
+
     /// Edits that leave every DNS record unchanged must still reach their
     /// target. On 2026-10-29 and 2026-12-24 a new `spec.mac` was in the store
     /// but every pass returned early because the *DNS* diff was empty; only a
@@ -1777,6 +1852,7 @@ mod pass_tests {
             mut reservations,
             mut policies,
             mut orgs,
+            ..
         } = harness().await;
         reservations.apply_watcher_event(&Event::InitDone);
         reservations.apply_watcher_event(&Event::Apply(reservation("aa")));

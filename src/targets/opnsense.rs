@@ -309,6 +309,13 @@ pub struct DnsmasqRange {
     pub start_addr: String,
     pub end_addr: String,
     pub description: String,
+    /// Seconds. `None` when the router's answer lacks the field; it is then
+    /// not compared, so that it cannot cause a write on every pass.
+    #[serde(default)]
+    pub lease_time: Option<String>,
+    /// `None` as for `lease_time`.
+    #[serde(default)]
+    pub domain: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -331,6 +338,21 @@ pub struct DnsmasqRangeSpec<'a> {
 }
 
 impl DnsmasqRangeSpec<'_> {
+    /// Whether the router already holds every field read back from it.
+    /// `interface` is a constant and is not compared.
+    fn matches(&self, live: &DnsmasqRange) -> bool {
+        live.start_addr == self.start
+            && live.end_addr == self.end
+            && live
+                .lease_time
+                .as_deref()
+                .is_none_or(|l| l == self.lease_time)
+            && live
+                .domain
+                .as_deref()
+                .is_none_or(|d| d.eq_ignore_ascii_case(self.zone))
+    }
+
     /// Build the OPNsense request body for this range.
     fn payload(&self) -> DnsmasqRangePayload {
         DnsmasqRangePayload {
@@ -1466,12 +1488,8 @@ impl OpnSenseClient {
 
     /// Create a new Dnsmasq DHCP range.
     pub async fn add_dnsmasq_range(&self, range: &DnsmasqRangeSpec<'_>) -> Result<(), Error> {
-        self.post_json_ok(
-            "/api/dnsmasq/settings/addRange",
-            &range.payload(),
-            "addRange",
-        )
-        .await
+        self.save_dnsmasq_range("/api/dnsmasq/settings/addRange", range)
+            .await
     }
 
     /// Update an existing Dnsmasq DHCP range by UUID.
@@ -1480,18 +1498,28 @@ impl OpnSenseClient {
         uuid: &str,
         range: &DnsmasqRangeSpec<'_>,
     ) -> Result<(), Error> {
-        self.post_json_ok(
-            &format!("/api/dnsmasq/settings/setRange/{uuid}"),
-            &range.payload(),
-            &format!("setRange({uuid})"),
-        )
-        .await
+        self.save_dnsmasq_range(&format!("/api/dnsmasq/settings/setRange/{uuid}"), range)
+            .await
+    }
+
+    /// OPNsense reports a rejected value as HTTP 200 with `"result":"failed"`.
+    async fn save_dnsmasq_range(
+        &self,
+        path: &str,
+        range: &DnsmasqRangeSpec<'_>,
+    ) -> Result<(), Error> {
+        let reply: serde_json::Value = self.post_json(path, &range.payload(), path).await?;
+        if reply["result"] == "saved" {
+            Ok(())
+        } else {
+            Err(Error::OpnSense(format!("{path} not saved: {reply}")))
+        }
     }
 
     /// Reconcile the Dnsmasq DHCP range to match the desired config.
     ///
     /// Uses marker `[fleet-dns:dhcp-range]` to identify the managed range.
-    /// Creates or updates the range from `config.range_start`/`range_end`.
+    /// Creates or updates the range from `config` and `zone`.
     /// Calls `dnsmasq_reconfigure()` after any mutation.
     pub async fn reconcile_dnsmasq_range(
         &self,
@@ -1524,30 +1552,16 @@ impl OpnSenseClient {
 
         match managed {
             Some(range) => {
-                let start_changed = range.start_addr != config.range_start;
-                let end_changed = range.end_addr != config.range_end;
-
-                if start_changed || end_changed {
+                if range_spec.matches(range) {
+                    debug!("Dnsmasq DHCP range unchanged");
+                } else {
                     if dry_run {
-                        info!(
-                            old_start = %range.start_addr,
-                            old_end = %range.end_addr,
-                            new_start = %config.range_start,
-                            new_end = %config.range_end,
-                            "[dry-run] would update Dnsmasq DHCP range"
-                        );
+                        info!(old = ?range, new = ?range_spec, "[dry-run] would update Dnsmasq DHCP range");
                     } else {
                         self.set_dnsmasq_range(&range.uuid, &range_spec).await?;
-                        info!(
-                            start = %config.range_start,
-                            end = %config.range_end,
-                            uuid = %range.uuid,
-                            "updated Dnsmasq DHCP range"
-                        );
+                        info!(old = ?range, new = ?range_spec, "updated Dnsmasq DHCP range");
                     }
                     stats.updated += 1;
-                } else {
-                    debug!("Dnsmasq DHCP range unchanged");
                 }
             }
             None => {

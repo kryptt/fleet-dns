@@ -159,12 +159,14 @@ impl MailReconciler {
         }
     }
 
+    /// Wait for the first complete MailAccount listing.
+    pub async fn wait_until_synced(&self) -> Result<(), Error> {
+        crate::discovery::wait_until_synced("mailaccount", &self.store).await
+    }
+
     pub async fn run_once(&self) -> Result<(), Error> {
         // An unsynced store looks like "every account was deleted".
-        self.store
-            .wait_until_ready()
-            .await
-            .map_err(|e| Error::Mail(format!("MailAccount store: {e}")))?;
+        self.wait_until_synced().await?;
         if self.dry_run {
             info!("[dry-run] skipping MailAccount reconciliation");
             return Ok(());

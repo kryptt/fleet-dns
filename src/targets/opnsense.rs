@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::ReconcileStats;
-use crate::config::UnresolvedZones;
+use crate::config::{DeleteGuard, UnresolvedZones};
 use crate::crd::DhcpConfigSpec;
 use crate::error::Error;
 use crate::state::{DnsEntry, Protocol, WanExpose};
@@ -1311,9 +1311,16 @@ impl OpnSenseClient {
     /// Each entry produces a reservation with marker `[fleet-dns:dhcp:{hostname}]`.
     /// A bare hostname is qualified into the zone carried on the entry, which
     /// comes from the reservation's organization.
+    ///
+    /// A lease is an orphan only when no DhcpReservation declares its hostname:
+    /// `declared` also names the ones left out of `reservations` this pass
+    /// (organization not resolved, unparseable IP). When `guard` refuses the
+    /// number of orphans, nothing is written.
     pub async fn reconcile_dnsmasq_hosts(
         &self,
         reservations: &[DhcpHostEntry],
+        declared: &HashSet<&str>,
+        guard: &DeleteGuard,
         dry_run: bool,
     ) -> Result<ReconcileStats, Error> {
         let existing = self.search_dnsmasq_hosts().await?;
@@ -1325,13 +1332,22 @@ impl OpnSenseClient {
             .filter_map(|h| extract_dhcp_hostname(&h.descr).map(|name| (name, h)))
             .collect();
 
-        let mut accounted: HashSet<&str> = HashSet::with_capacity(reservations.len());
+        let orphans: Vec<(&str, &DnsmasqHost)> = existing
+            .iter()
+            .filter_map(|h| extract_dhcp_hostname(&h.descr).map(|name| (name, h)))
+            .filter(|(name, _)| !declared.contains(name))
+            .collect();
+        guard
+            .check(orphans.len(), existing_by_hostname.len())
+            .map_err(|refused| {
+                Error::Policy(format!(
+                    "DHCP leases: {refused}; set ALLOW_MASS_DELETE=true to override"
+                ))
+            })?;
 
         for entry in reservations {
             let marker = dnsmasq_host_marker(&entry.hostname);
             let (host, domain) = dhcp_host_domain(&entry.hostname, &entry.zone);
-
-            accounted.insert(&entry.hostname);
 
             match existing_by_hostname.get(entry.hostname.as_str()) {
                 Some(existing_host) => {
@@ -1397,29 +1413,22 @@ impl OpnSenseClient {
         }
 
         // Delete orphaned DHCP hosts that fleet-dns manages but no longer desires.
-        for host in &existing {
-            let hostname = match extract_dhcp_hostname(&host.descr) {
-                Some(h) => h,
-                None => continue,
-            };
-
-            if !accounted.contains(hostname) {
-                if dry_run {
-                    info!(
-                        hostname = hostname,
-                        uuid = %host.uuid,
-                        "[dry-run] would delete orphaned Dnsmasq DHCP host"
-                    );
-                } else {
-                    self.del_dnsmasq_host(&host.uuid).await?;
-                    info!(
-                        hostname = hostname,
-                        uuid = %host.uuid,
-                        "deleted orphaned Dnsmasq DHCP host"
-                    );
-                }
-                stats.deleted += 1;
+        for (hostname, host) in orphans {
+            if dry_run {
+                info!(
+                    hostname = hostname,
+                    uuid = %host.uuid,
+                    "[dry-run] would delete orphaned Dnsmasq DHCP host"
+                );
+            } else {
+                self.del_dnsmasq_host(&host.uuid).await?;
+                info!(
+                    hostname = hostname,
+                    uuid = %host.uuid,
+                    "deleted orphaned Dnsmasq DHCP host"
+                );
             }
+            stats.deleted += 1;
         }
 
         let mutated = stats.created > 0 || stats.updated > 0 || stats.deleted > 0;

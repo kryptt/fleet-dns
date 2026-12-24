@@ -1,13 +1,20 @@
 use std::future::Future;
+use std::hash::Hash;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use kube::runtime::WatchStreamExt;
-use kube::runtime::reflector::{self, Store};
+use kube::runtime::reflector::{self, Lookup, Store};
 use kube::runtime::watcher;
 use kube::{Api, Client};
 use serde::Deserialize;
 use tracing::{error, warn};
+
+use crate::error::Error;
+
+/// How often [`wait_until_synced`] reports a store that is still not listed.
+const SYNC_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Start a reflector that watches all resources of type `T` cluster-wide.
 ///
@@ -96,6 +103,31 @@ pub fn parse_multus_ip(annotation: &str, network_name: &str) -> Option<IpAddr> {
         Err(e) => {
             warn!(%e, ip = %ip_str, "failed to parse Multus IP address");
             None
+        }
+    }
+}
+
+/// Wait until `store` holds one complete listing.
+///
+/// Waits without a limit: an unlisted store is indistinguishable from "every
+/// object was deleted", so going on would delete what those objects own. A
+/// missing CRD (the list returns 404) therefore keeps the pod not ready, with
+/// an ERROR naming the resource every [`SYNC_REPORT_INTERVAL`], until the CRD
+/// is installed; the watcher keeps retrying, so no restart is needed.
+pub async fn wait_until_synced<K>(resource: &str, store: &Store<K>) -> Result<(), Error>
+where
+    K: Lookup + Clone + 'static,
+    K::DynamicType: Eq + Hash + Clone,
+{
+    loop {
+        match tokio::time::timeout(SYNC_REPORT_INTERVAL, store.wait_until_ready()).await {
+            Ok(ready) => {
+                return ready.map_err(|e| Error::Config(format!("{resource} store: {e}")));
+            }
+            Err(_) => error!(
+                resource,
+                "initial list not complete; nothing is reconciled until it is (is the CRD installed and listing allowed?)"
+            ),
         }
     }
 }

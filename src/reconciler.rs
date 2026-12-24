@@ -14,6 +14,7 @@ use crate::ReconcileStats;
 use crate::apply::{DebouncedApply, FlushOutcome, flush_pending};
 use crate::config::{Config, OrgBuild, UnresolvedZones};
 use crate::crd::{CoreDnsPolicy, DhcpConfig, DhcpReservation, OidcApplication, Organization};
+use crate::discovery::wait_until_synced;
 use crate::error::Error;
 use crate::metrics::{Metrics, error_label, target_label};
 use crate::oidc_state::{OidcAppDesired, build_oidc_desired};
@@ -277,6 +278,29 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Wait until every store this reconciler reads holds a complete listing.
+    ///
+    /// Any one of them being empty by accident removes something: leases,
+    /// CoreDNS fragments, records, OIDC Middlewares.
+    pub async fn wait_until_synced(&self) -> Result<(), Error> {
+        tokio::try_join!(
+            wait_until_synced("service", &self.service_store),
+            wait_until_synced("ingressroute", &self.ingress_store),
+            wait_until_synced("pod", &self.pod_store),
+            wait_until_synced("corednspolicy", &self.policy_store),
+            wait_until_synced("dhcpreservation", &self.reservation_store),
+            wait_until_synced("dhcpconfig", &self.dhcp_config_store),
+            wait_until_synced("organization", &self.org_store),
+            async {
+                match &self.oidc_store {
+                    Some(store) => wait_until_synced("oidcapplication", store).await,
+                    None => Ok(()),
+                }
+            },
+        )?;
+        Ok(())
+    }
+
     /// Execute a single reconciliation pass.
     ///
     /// Ordering: NAT -> Unbound -> CoreDNS -> Cloudflare -> Dnsmasq.
@@ -285,6 +309,9 @@ impl Reconciler {
     ///   without matching port forwards).
     /// - Dnsmasq always runs (DHCP is independent of DNS/NAT success).
     pub async fn run_once(&self) -> Result<(), Error> {
+        // Immediate once synced; here so that no caller can skip it.
+        self.wait_until_synced().await?;
+
         let start = Instant::now();
         self.metrics.reconciliations_total.inc();
 
@@ -781,10 +808,22 @@ impl Reconciler {
             })
             .collect();
 
+        let declared: HashSet<&str> = reservations
+            .iter()
+            .map(|r| r.spec.hostname.as_str())
+            .collect();
         let dnsmasq_result = self
             .opnsense
-            .reconcile_dnsmasq_hosts(&host_entries, self.config.dry_run)
+            .reconcile_dnsmasq_hosts(
+                &host_entries,
+                &declared,
+                &self.config.delete_guard,
+                self.config.dry_run,
+            )
             .await;
+        if matches!(dnsmasq_result, Err(Error::Policy(_))) {
+            self.metrics.mass_delete_refused_total.inc();
+        }
         specs_applied &= dnsmasq_result.is_ok();
         self.record_target_result("dnsmasq", "dnsmasq_hosts", &dnsmasq_result, true);
 
@@ -1496,12 +1535,12 @@ mod oidc_provider_tests {
 }
 
 #[cfg(test)]
-mod spec_edit_tests {
+mod pass_tests {
     use super::*;
     use crate::crd::{CoreDnsPolicySpec, DhcpReservationSpec, OrganizationSpec};
     use axum::Json;
     use axum::http::{StatusCode, Uri};
-    use kube::runtime::reflector::{self, store::Writer};
+    use kube::runtime::reflector::{Lookup, store::Writer};
     use kube::runtime::watcher::Event;
     use serde_json::{Value, json};
 
@@ -1510,9 +1549,12 @@ mod spec_edit_tests {
     struct Fake {
         /// MAC the router holds for the one reservation.
         router_mac: String,
+        /// Marker hostnames of further leases on the router.
+        extra_leases: Vec<String>,
         fail_set_host: bool,
         set_host_calls: usize,
         configmap_applies: usize,
+        deleted_leases: Vec<String>,
     }
 
     fn respond(fake: &Mutex<Fake>, path: &str, body: &str) -> (StatusCode, Json<Value>) {
@@ -1521,10 +1563,23 @@ mod spec_edit_tests {
             "/api/interfaces/overview/interfaces_info" => {
                 json!({"rows": [{"identifier": "wan", "addr4": "203.0.113.1/32"}]})
             }
-            "/api/dnsmasq/settings/searchHost" => json!({"rows": [{
-                "uuid": "u1", "host": "battery", "domain": "hr-home.xyz", "ip": "192.168.2.108",
-                "hwaddr": fake.router_mac, "descr": "[fleet-dns:dhcp:battery]",
-            }]}),
+            "/api/dnsmasq/settings/searchHost" => {
+                let lease = |uuid: &str, name: &str| {
+                    json!({
+                        "uuid": uuid, "host": name, "domain": "hr-home.xyz", "ip": "192.168.2.108",
+                        "hwaddr": fake.router_mac, "descr": format!("[fleet-dns:dhcp:{name}]"),
+                    })
+                };
+                let extra = fake.extra_leases.iter().map(|name| lease(name, name));
+                let rows: Vec<Value> = std::iter::once(lease("u1", "battery"))
+                    .chain(extra)
+                    .collect();
+                json!({ "rows": rows })
+            }
+            _ if path.starts_with("/api/dnsmasq/settings/delHost/") => {
+                fake.deleted_leases.push(path.to_owned());
+                json!({"result": "deleted"})
+            }
             "/api/dnsmasq/settings/setHost/u1" => {
                 fake.set_host_calls += 1;
                 if fake.fail_set_host {
@@ -1598,12 +1653,28 @@ mod spec_edit_tests {
         CoreDnsPolicy::new("extra", spec)
     }
 
-    /// Edits that leave every DNS record unchanged must still reach their
-    /// target. On 2026-10-29 and 2026-12-24 a new `spec.mac` was in the store
-    /// but every pass returned early because the *DNS* diff was empty; only a
-    /// restart (empty cache, so everything differs) applied it.
-    #[tokio::test]
-    async fn spec_edits_without_a_dns_change_are_applied() {
+    /// A store that finished listing with no objects.
+    fn synced<K>() -> Writer<K>
+    where
+        K: Lookup + Clone + 'static,
+        K::DynamicType: Default + Eq + std::hash::Hash + Clone,
+    {
+        let mut writer = Writer::default();
+        writer.apply_watcher_event(&Event::Init);
+        writer.apply_watcher_event(&Event::InitDone);
+        writer
+    }
+
+    struct Harness {
+        fake: Arc<Mutex<Fake>>,
+        reconciler: Reconciler,
+        /// Not listed yet: each test decides when it is.
+        reservations: Writer<DhcpReservation>,
+        policies: Writer<CoreDnsPolicy>,
+        orgs: Writer<Organization>,
+    }
+
+    async fn harness() -> Harness {
         let fake = Arc::new(Mutex::new(Fake {
             router_mac: "aa".to_owned(),
             ..Fake::default()
@@ -1615,12 +1686,11 @@ mod spec_edit_tests {
             "status": {"podIP": "192.168.2.1"},
         }))
         .unwrap();
-        let mut pods = Writer::<Pod>::default();
+        let mut pods = synced::<Pod>();
         pods.apply_watcher_event(&Event::Apply(traefik));
-        let mut reservations = Writer::<DhcpReservation>::default();
-        reservations.apply_watcher_event(&Event::Apply(reservation("aa")));
-        let mut policies = Writer::<CoreDnsPolicy>::default();
-        let mut orgs = Writer::<Organization>::default();
+        let reservations = Writer::<DhcpReservation>::default();
+        let policies = synced::<CoreDnsPolicy>();
+        let orgs = synced::<Organization>();
 
         let kube = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
         let reconciler = Reconciler::new(
@@ -1630,15 +1700,86 @@ mod spec_edit_tests {
             OpnSenseClient::new(&url, "k", "s").unwrap(),
             None,
             Metrics::new(&mut Default::default()),
-            reflector::store().0,
+            synced().as_reader(),
             pods.as_reader(),
-            reflector::store().0,
-            reflector::store().0,
+            synced().as_reader(),
+            synced().as_reader(),
             reservations.as_reader(),
             policies.as_reader(),
             None,
             orgs.as_reader(),
         );
+        Harness {
+            fake,
+            reconciler,
+            reservations,
+            policies,
+            orgs,
+        }
+    }
+
+    /// The first pass after a start used to run as soon as the *pod* store was
+    /// filled; a reservation list still in flight read as "no reservations".
+    #[tokio::test]
+    async fn no_pass_runs_before_every_store_is_listed() {
+        let mut h = harness().await;
+        // Listing in progress: objects seen, but not complete.
+        h.reservations.apply_watcher_event(&Event::Init);
+        let early = tokio::time::timeout(Duration::from_millis(300), h.reconciler.run_once());
+        assert!(early.await.is_err(), "a pass ran on an unlisted store");
+        assert!(h.fake.lock().unwrap().deleted_leases.is_empty());
+
+        h.reservations
+            .apply_watcher_event(&Event::InitApply(reservation("aa")));
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reconciler.run_once().await.unwrap();
+        assert!(h.fake.lock().unwrap().deleted_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_deletions_are_guarded() {
+        let mut h = harness().await;
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("aa")));
+        let leases = |n: usize| (0..n).map(|i| format!("lease-{i}")).collect::<Vec<_>>();
+
+        h.fake.lock().unwrap().extra_leases = leases(11);
+        h.reconciler.run_once().await.unwrap();
+        assert!(
+            h.fake.lock().unwrap().deleted_leases.is_empty(),
+            "11 lease deletions in one pass must be refused"
+        );
+
+        // A declared reservation that could not be resolved is not an orphan.
+        let mut skipped = reservation("cc");
+        skipped.metadata.name = Some("skipped".to_owned());
+        skipped.spec.hostname = "lease-0".to_owned();
+        skipped.spec.org = Some("unknown".to_owned());
+        h.reservations.apply_watcher_event(&Event::Apply(skipped));
+        h.fake.lock().unwrap().extra_leases = leases(2);
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(
+            h.fake.lock().unwrap().deleted_leases,
+            ["/api/dnsmasq/settings/delHost/lease-1"]
+        );
+    }
+
+    /// Edits that leave every DNS record unchanged must still reach their
+    /// target. On 2026-10-29 and 2026-12-24 a new `spec.mac` was in the store
+    /// but every pass returned early because the *DNS* diff was empty; only a
+    /// restart (empty cache, so everything differs) applied it.
+    #[tokio::test]
+    async fn spec_edits_without_a_dns_change_are_applied() {
+        let Harness {
+            fake,
+            reconciler,
+            mut reservations,
+            mut policies,
+            mut orgs,
+        } = harness().await;
+        reservations.apply_watcher_event(&Event::InitDone);
+        reservations.apply_watcher_event(&Event::Apply(reservation("aa")));
 
         reconciler.run_once().await.unwrap();
         reconciler.run_once().await.unwrap();

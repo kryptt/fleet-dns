@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::{Pod, Service};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
+use kube::core::object::HasSpec;
 use kube::runtime::reflector::Store;
 use kube::{Api, Client};
 use tracing::{debug, error, info, warn};
@@ -13,6 +14,7 @@ use crate::ReconcileStats;
 use crate::apply::{DebouncedApply, FlushOutcome, flush_pending};
 use crate::config::{Config, OrgBuild, UnresolvedZones};
 use crate::crd::{CoreDnsPolicy, DhcpConfig, DhcpReservation, OidcApplication, Organization};
+use crate::discovery::wait_until_synced;
 use crate::error::Error;
 use crate::metrics::{Metrics, error_label, target_label};
 use crate::oidc_state::{OidcAppDesired, build_oidc_desired};
@@ -55,6 +57,9 @@ pub struct Reconciler {
     kube_client: Client,
     metrics: Metrics,
     current_state: Mutex<DnsState>,
+    /// CRD specs the targets last accepted (see [`spec_fingerprint`]). `None`
+    /// until a pass succeeds on every target, and again after one that did not.
+    applied_specs: Mutex<Option<BTreeSet<String>>>,
     wan_ip: Mutex<Option<IpAddr>>,
     /// Coalesced Unbound activation: record writes land immediately, but the
     /// `reconfigure` that restarts the daemon waits for the stream to go quiet
@@ -104,6 +109,7 @@ impl Reconciler {
             kube_client,
             metrics,
             current_state: Mutex::new(DnsState::new()),
+            applied_specs: Mutex::new(None),
             wan_ip: Mutex::new(None),
             unbound_apply,
             unbound_apply_gate: tokio::sync::Mutex::new(()),
@@ -218,18 +224,9 @@ impl Reconciler {
         all_entries: &[DnsEntry],
         unresolved: &UnresolvedZones,
     ) -> Result<(), Error> {
-        let published = match self.opnsense.published_records().await {
-            Ok(published) => published,
-            Err(e) => {
-                // The Unbound target re-reads the same two endpoints and fails
-                // closed on its own, deleting nothing this pass.
-                warn!(
-                    error = %e,
-                    "cannot read the records the router publishes; deletions this pass are limited to the cached view"
-                );
-                return Ok(());
-            }
-        };
+        // Unreadable is not empty: without this list the deletions cannot be
+        // counted, and the target's own read of it may well succeed.
+        let published = self.opnsense.published_records().await?;
 
         if published.is_empty() {
             return Ok(());
@@ -273,6 +270,29 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Wait until every store this reconciler reads holds a complete listing.
+    ///
+    /// Any one of them being empty by accident removes something: leases,
+    /// CoreDNS fragments, records, OIDC Middlewares.
+    pub async fn wait_until_synced(&self) -> Result<(), Error> {
+        tokio::try_join!(
+            wait_until_synced("service", &self.service_store),
+            wait_until_synced("ingressroute", &self.ingress_store),
+            wait_until_synced("pod", &self.pod_store),
+            wait_until_synced("corednspolicy", &self.policy_store),
+            wait_until_synced("dhcpreservation", &self.reservation_store),
+            wait_until_synced("dhcpconfig", &self.dhcp_config_store),
+            wait_until_synced("organization", &self.org_store),
+            async {
+                match &self.oidc_store {
+                    Some(store) => wait_until_synced("oidcapplication", store).await,
+                    None => Ok(()),
+                }
+            },
+        )?;
+        Ok(())
+    }
+
     /// Execute a single reconciliation pass.
     ///
     /// Ordering: NAT -> Unbound -> CoreDNS -> Cloudflare -> Dnsmasq.
@@ -281,6 +301,9 @@ impl Reconciler {
     ///   without matching port forwards).
     /// - Dnsmasq always runs (DHCP is independent of DNS/NAT success).
     pub async fn run_once(&self) -> Result<(), Error> {
+        // Immediate once synced; here so that no caller can skip it.
+        self.wait_until_synced().await?;
+
         let start = Instant::now();
         self.metrics.reconciliations_total.inc();
 
@@ -469,6 +492,10 @@ impl Reconciler {
     }
 
     async fn reconcile_inner(&self) -> Result<(), Error> {
+        // Taken before `build_orgs` reads the same store: an edit landing in
+        // between is then seen as a change by the next pass, never lost.
+        let organizations = self.org_store.state();
+
         // 0. Organization registry for this pass, from the CRDs. Zones it could
         //    not resolve are quarantined: their records are never removed.
         let build = self.build_orgs().await;
@@ -510,6 +537,11 @@ impl Reconciler {
         let reservations: Vec<_> = self.reservation_store.state();
         let all_reservations = merge_dhcp_reservations(&mut desired, &reservations, orgs);
         let dhcp_configs: Vec<_> = self.dhcp_config_store.state();
+        let specs: BTreeSet<String> = spec_fingerprint(&reservations)
+            .chain(spec_fingerprint(&dhcp_configs))
+            .chain(spec_fingerprint(&policies))
+            .chain(spec_fingerprint(&organizations))
+            .collect();
 
         // 3c. A `-direct` record whose workload is asleep keeps its name: a
         //     scale-to-zero backing pod (sablier) is not a lost macvlan IP, and
@@ -521,19 +553,7 @@ impl Reconciler {
         //     the cache above is empty on every pod start and the deletion runs
         //     in the targets against the router, so a cache-only view deleted
         //     every sleeping workload's name on the first pass after a deploy.
-        let published_overrides = match self.opnsense.published_override_ips().await {
-            Ok(rows) => rows,
-            Err(e) => {
-                // The Unbound target re-reads the same endpoint and fails
-                // closed on its own (it deletes nothing), so nothing expires
-                // here either — the grace window is simply not advanced.
-                warn!(
-                    error = %e,
-                    "cannot read the records the router publishes; -direct records are held on the cached view only this pass"
-                );
-                Vec::new()
-            }
-        };
+        let published_overrides = self.opnsense.published_override_ips().await?;
         let direct = Self::lock_or_recover(&self.direct_grace).carry_forward(
             &mut desired,
             &current,
@@ -633,7 +653,18 @@ impl Reconciler {
             self.record_target_result("oidc", "zitadel", &oidc_result, true);
         }
 
-        if !has_changes {
+        // The DNS diff cannot see a spec edit that leaves every record as it
+        // was: a reservation's MAC, the DHCP range, a CoreDNS fragment.
+        let specs_changed = Self::lock_or_recover(&self.applied_specs).as_ref() != Some(&specs);
+
+        if !has_changes && !specs_changed {
+            return Ok(());
+        }
+        // Reservations of an unresolved organization are missing from
+        // `all_reservations`, so Dnsmasq would delete their leases. Do not
+        // start such a pass for a spec edit alone; it stays pending.
+        if !has_changes && !unresolved.is_empty() {
+            warn!("CRD specs changed; not applied until every organization resolves");
             return Ok(());
         }
 
@@ -641,6 +672,7 @@ impl Reconciler {
             add = changes.add.len(),
             update = changes.update.len(),
             remove = changes.remove.len(),
+            specs_changed,
             "state diff computed"
         );
 
@@ -653,6 +685,8 @@ impl Reconciler {
         // 6. Reconcile targets.
         //    NAT failure prevents Cloudflare, but Unbound and CoreDNS always run.
         let mut nat_ok = true;
+        // Cleared when any target fails, so the next pass retries.
+        let mut all_applied = true;
 
         // -- NAT (external, managed-only entries with WAN expose) --
         let nat_result = self
@@ -661,6 +695,7 @@ impl Reconciler {
             .await;
         if nat_result.is_err() {
             nat_ok = false;
+            all_applied = false;
         }
         self.record_held("nat", &nat_result);
         self.record_target_result("nat", "opnsense_nat", &nat_result, true);
@@ -675,6 +710,7 @@ impl Reconciler {
         let unbound_mutated = unbound_result
             .as_ref()
             .is_ok_and(|stats| stats.created > 0 || stats.updated > 0 || stats.deleted > 0);
+        all_applied &= unbound_result.is_ok();
         self.record_held("unbound", &unbound_result);
         self.record_target_result("unbound", "opnsense_unbound", &unbound_result, false);
         if unbound_mutated && !self.config.dry_run {
@@ -696,6 +732,7 @@ impl Reconciler {
             )
             .await
             {
+                all_applied = false;
                 warn!(error = %e, "CoreDNS reconciliation failed");
                 self.metrics
                     .errors_total
@@ -710,6 +747,7 @@ impl Reconciler {
         } else {
             // The published ConfigMap could not be read, so the render cannot be
             // proven not to drop an unresolved zone: leave it alone this pass.
+            all_applied = false;
             self.metrics
                 .errors_total
                 .get_or_create(&error_label("coredns"))
@@ -733,6 +771,7 @@ impl Reconciler {
                     .cloudflare
                     .reconcile(org, &org_entries, wan_ip, self.config.dry_run)
                     .await;
+                all_applied &= cf_result.is_ok();
                 self.record_target_result("cloudflare", "cloudflare", &cf_result, false);
             }
         }
@@ -752,10 +791,23 @@ impl Reconciler {
             })
             .collect();
 
+        let declared: HashSet<&str> = reservations
+            .iter()
+            .map(|r| r.spec.hostname.as_str())
+            .collect();
         let dnsmasq_result = self
             .opnsense
-            .reconcile_dnsmasq_hosts(&host_entries, self.config.dry_run)
+            .reconcile_dnsmasq_hosts(
+                &host_entries,
+                &declared,
+                &self.config.delete_guard,
+                self.config.dry_run,
+            )
             .await;
+        if matches!(dnsmasq_result, Err(Error::Policy(_))) {
+            self.metrics.mass_delete_refused_total.inc();
+        }
+        all_applied &= dnsmasq_result.is_ok();
         self.record_target_result("dnsmasq", "dnsmasq_hosts", &dnsmasq_result, true);
 
         if let Some(dhcp_config) = dhcp_configs.first() {
@@ -775,28 +827,32 @@ impl Reconciler {
                 self.metrics
                     .ip_conflicts_total
                     .inc_by(conflicts.len() as u64);
-            } else {
-                let range_org = orgs
-                    .resolve(dhcp_config.spec.org.as_deref())
-                    .unwrap_or_else(|| orgs.default_org());
-                match self
+            } else if let Some(range_org) = orgs.resolve(dhcp_config.spec.org.as_deref()) {
+                if specs_changed {
+                    warn!(
+                        "DhcpConfig gateway and dns_servers are not written to the router; set them as DHCP options in OPNsense"
+                    );
+                }
+                let range_result = self
                     .opnsense
                     .reconcile_dnsmasq_range(
                         &dhcp_config.spec,
                         &range_org.zone,
                         self.config.dry_run,
                     )
-                    .await
-                {
-                    Ok(_stats) => {}
-                    Err(e) => {
-                        warn!(error = %e, "Dnsmasq range reconciliation failed");
-                        self.metrics
-                            .errors_total
-                            .get_or_create(&error_label("dnsmasq_range"))
-                            .inc();
-                    }
+                    .await;
+                if let Err(e) = range_result {
+                    all_applied = false;
+                    warn!(error = %e, "Dnsmasq range reconciliation failed");
+                    self.metrics
+                        .errors_total
+                        .get_or_create(&error_label("dnsmasq_range"))
+                        .inc();
                 }
+            } else {
+                // The default organization's zone would replace the right one.
+                all_applied = false;
+                warn!(org = ?dhcp_config.spec.org, "DhcpConfig organization not resolved; range left as it is");
             }
 
             // Update pool size metric (range_end - range_start + 1).
@@ -819,6 +875,11 @@ impl Reconciler {
 
         // 7. Update cached current state.
         *self.lock_state() = desired;
+        if !all_applied {
+            *Self::lock_or_recover(&self.applied_specs) = None;
+        } else if unresolved.is_empty() {
+            *Self::lock_or_recover(&self.applied_specs) = Some(specs);
+        }
 
         Ok(())
     }
@@ -898,6 +959,18 @@ impl Reconciler {
         })
         .await
     }
+}
+
+/// One comparable line per object spec.
+///
+/// Metadata is left out on purpose: status patches and label edits change it
+/// without changing anything a target renders.
+fn spec_fingerprint<K>(objects: &[Arc<K>]) -> impl Iterator<Item = String>
+where
+    K: HasSpec,
+    K::Spec: std::fmt::Debug,
+{
+    objects.iter().map(|object| format!("{:?}", object.spec()))
 }
 
 /// Find the Traefik pod's macvlan IP from the pod store.
@@ -1446,5 +1519,416 @@ mod oidc_provider_tests {
         let p = OidcProvider::for_org(&org(Some("https://sso.quota.fitness"), None), "https://z");
         assert_eq!(p.url, "https://sso.quota.fitness");
         assert_eq!(p.scopes(&["openid".to_owned()]), ["openid"]);
+    }
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+    use crate::crd::{CoreDnsPolicySpec, DhcpReservationSpec, OrganizationSpec};
+    use axum::Json;
+    use axum::http::{StatusCode, Uri};
+    use kube::runtime::reflector::{Lookup, store::Writer};
+    use kube::runtime::watcher::Event;
+    use serde_json::{Value, json};
+
+    /// One fake server standing in for both OPNsense and the Kubernetes API.
+    #[derive(Default)]
+    struct Fake {
+        /// MAC the router holds for the one reservation.
+        router_mac: String,
+        /// Marker hostnames of further leases on the router.
+        extra_leases: Vec<String>,
+        fail_set_host: bool,
+        set_host_calls: usize,
+        configmap_applies: usize,
+        deleted_leases: Vec<String>,
+        /// The managed DHCP range as the router returns it.
+        range: Option<Value>,
+        reject_range: bool,
+        set_range_calls: usize,
+        override_reads: usize,
+        /// Which read of the host overrides fails, counted from 1.
+        fail_override_read: usize,
+    }
+
+    fn respond(fake: &Mutex<Fake>, path: &str, body: &str) -> (StatusCode, Json<Value>) {
+        let mut fake = fake.lock().unwrap();
+        let reply = match path {
+            "/api/interfaces/overview/interfaces_info" => {
+                json!({"rows": [{"identifier": "wan", "addr4": "203.0.113.1/32"}]})
+            }
+            "/api/dnsmasq/settings/searchHost" => {
+                let lease = |uuid: &str, name: &str| {
+                    json!({
+                        "uuid": uuid, "host": name, "domain": "hr-home.xyz", "ip": "192.168.2.108",
+                        "hwaddr": fake.router_mac, "descr": format!("[fleet-dns:dhcp:{name}]"),
+                    })
+                };
+                let extra = fake.extra_leases.iter().map(|name| lease(name, name));
+                let rows: Vec<Value> = std::iter::once(lease("u1", "battery"))
+                    .chain(extra)
+                    .collect();
+                json!({ "rows": rows })
+            }
+            "/api/unbound/settings/search_host_override" => {
+                fake.override_reads += 1;
+                if fake.override_reads == fake.fail_override_read {
+                    return (StatusCode::GATEWAY_TIMEOUT, Json(json!({})));
+                }
+                json!({"rows": []})
+            }
+            "/api/dnsmasq/settings/searchRange" => {
+                json!({"rows": fake.range.iter().collect::<Vec<_>>()})
+            }
+            "/api/dnsmasq/settings/setRange/r1" => {
+                fake.set_range_calls += 1;
+                if fake.reject_range {
+                    return (StatusCode::OK, Json(json!({"result": "failed"})));
+                }
+                let sent: Value = serde_json::from_str(body).unwrap();
+                fake.range = Some(sent["range"].clone());
+                fake.range.as_mut().unwrap()["uuid"] = json!("r1");
+                json!({"result": "saved"})
+            }
+            _ if path.starts_with("/api/dnsmasq/settings/delHost/") => {
+                fake.deleted_leases.push(path.to_owned());
+                json!({"result": "deleted"})
+            }
+            "/api/dnsmasq/settings/setHost/u1" => {
+                fake.set_host_calls += 1;
+                if fake.fail_set_host {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+                }
+                let sent: Value = serde_json::from_str(body).unwrap();
+                fake.router_mac = sent["host"]["hwaddr"].as_str().unwrap().to_owned();
+                json!({"result": "saved"})
+            }
+            "/api/v1/namespaces/kube-system/configmaps/coredns-custom" => {
+                fake.configmap_applies += 1;
+                json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "coredns-custom"}})
+            }
+            _ => json!({"rows": [], "result": "saved", "status": "ok"}),
+        };
+        (StatusCode::OK, Json(reply))
+    }
+
+    async fn serve(fake: Arc<Mutex<Fake>>) -> String {
+        let app = axum::Router::new().fallback(move |uri: Uri, body: String| {
+            let reply = respond(&fake, uri.path(), &body);
+            async move { reply }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    fn config(url: &str) -> Config {
+        Config {
+            cloudflare_api_token: "t".to_owned(),
+            opnsense_url: url.to_owned(),
+            opnsense_api_key: "k".to_owned(),
+            opnsense_api_secret: "s".to_owned(),
+            default_reconcile_interval: Duration::from_secs(300),
+            default_dns_ttl: Duration::from_secs(300),
+            wan_interface: "wan".to_owned(),
+            dry_run: false,
+            orgs: crate::Orgs::single(crate::Org::new("hr-home", "hr-home.xyz")),
+            default_org: "hr-home".to_owned(),
+            delete_guard: crate::config::DeleteGuard::default(),
+            unbound_apply_delay: Duration::from_secs(60),
+            direct_record_grace: Duration::from_secs(300),
+            zitadel_url: None,
+            zitadel_key_id: None,
+            zitadel_user_id: None,
+            zitadel_private_key: None,
+        }
+    }
+
+    fn reservation(mac: &str) -> DhcpReservation {
+        let spec = DhcpReservationSpec {
+            mac: mac.to_owned(),
+            ip: "192.168.2.108".to_owned(),
+            hostname: "battery".to_owned(),
+            org: None,
+            description: None,
+        };
+        DhcpReservation::new("battery", spec)
+    }
+
+    fn policy(content: &str) -> CoreDnsPolicy {
+        let spec = CoreDnsPolicySpec {
+            policy_type: "template".to_owned(),
+            zone: None,
+            org: None,
+            key: "extra.server".to_owned(),
+            content: content.to_owned(),
+        };
+        CoreDnsPolicy::new("extra", spec)
+    }
+
+    /// A store that finished listing with no objects.
+    fn synced<K>() -> Writer<K>
+    where
+        K: Lookup + Clone + 'static,
+        K::DynamicType: Default + Eq + std::hash::Hash + Clone,
+    {
+        let mut writer = Writer::default();
+        writer.apply_watcher_event(&Event::Init);
+        writer.apply_watcher_event(&Event::InitDone);
+        writer
+    }
+
+    struct Harness {
+        fake: Arc<Mutex<Fake>>,
+        reconciler: Reconciler,
+        /// Not listed yet: each test decides when it is.
+        reservations: Writer<DhcpReservation>,
+        policies: Writer<CoreDnsPolicy>,
+        dhcp_configs: Writer<DhcpConfig>,
+        orgs: Writer<Organization>,
+    }
+
+    async fn harness() -> Harness {
+        let fake = Arc::new(Mutex::new(Fake {
+            router_mac: "aa".to_owned(),
+            ..Fake::default()
+        }));
+        let url = serve(fake.clone()).await;
+
+        let traefik: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "traefik", "namespace": "ingress", "labels": {"app": "traefik"}},
+            "status": {"podIP": "192.168.2.1"},
+        }))
+        .unwrap();
+        let mut pods = synced::<Pod>();
+        pods.apply_watcher_event(&Event::Apply(traefik));
+        let reservations = Writer::<DhcpReservation>::default();
+        let policies = synced::<CoreDnsPolicy>();
+        let dhcp_configs = synced::<DhcpConfig>();
+        let orgs = synced::<Organization>();
+
+        let kube = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let reconciler = Reconciler::new(
+            config(&url),
+            kube,
+            CloudflareClient::new("t").unwrap(),
+            OpnSenseClient::new(&url, "k", "s").unwrap(),
+            None,
+            Metrics::new(&mut Default::default()),
+            synced().as_reader(),
+            pods.as_reader(),
+            synced().as_reader(),
+            dhcp_configs.as_reader(),
+            reservations.as_reader(),
+            policies.as_reader(),
+            None,
+            orgs.as_reader(),
+        );
+        Harness {
+            fake,
+            reconciler,
+            reservations,
+            policies,
+            dhcp_configs,
+            orgs,
+        }
+    }
+
+    /// The first pass after a start used to run as soon as the *pod* store was
+    /// filled; a reservation list still in flight read as "no reservations".
+    #[tokio::test]
+    async fn no_pass_runs_before_every_store_is_listed() {
+        let mut h = harness().await;
+        // Listing in progress: objects seen, but not complete.
+        h.reservations.apply_watcher_event(&Event::Init);
+        let early = tokio::time::timeout(Duration::from_millis(300), h.reconciler.run_once());
+        assert!(early.await.is_err(), "a pass ran on an unlisted store");
+        assert!(h.fake.lock().unwrap().deleted_leases.is_empty());
+
+        h.reservations
+            .apply_watcher_event(&Event::InitApply(reservation("aa")));
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reconciler.run_once().await.unwrap();
+        assert!(h.fake.lock().unwrap().deleted_leases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_deletions_are_guarded() {
+        let mut h = harness().await;
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("aa")));
+        let leases = |n: usize| (0..n).map(|i| format!("lease-{i}")).collect::<Vec<_>>();
+
+        h.fake.lock().unwrap().extra_leases = leases(11);
+        h.reconciler.run_once().await.unwrap();
+        assert!(
+            h.fake.lock().unwrap().deleted_leases.is_empty(),
+            "11 lease deletions in one pass must be refused"
+        );
+
+        // A declared reservation that could not be resolved is not an orphan.
+        let mut skipped = reservation("cc");
+        skipped.metadata.name = Some("skipped".to_owned());
+        skipped.spec.hostname = "lease-0".to_owned();
+        skipped.spec.org = Some("unknown".to_owned());
+        h.reservations.apply_watcher_event(&Event::Apply(skipped));
+        h.fake.lock().unwrap().extra_leases = leases(2);
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(
+            h.fake.lock().unwrap().deleted_leases,
+            ["/api/dnsmasq/settings/delHost/lease-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_router_read_is_a_failure_not_an_empty_answer() {
+        let mut h = harness().await;
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("bb")));
+        let applies = |h: &Harness| h.fake.lock().unwrap().configmap_applies;
+        let fail_read = |h: &Harness, n: usize| {
+            let mut fake = h.fake.lock().unwrap();
+            fake.override_reads = 0;
+            fake.fail_override_read = n;
+        };
+
+        // The -direct grace window, then the deletion guard.
+        for read in [1, 2] {
+            fail_read(&h, read);
+            assert!(h.reconciler.run_once().await.is_err(), "read {read}");
+            assert_eq!(h.fake.lock().unwrap().set_host_calls, 0);
+            assert_eq!(applies(&h), 0);
+        }
+
+        // The Unbound target itself: the others go on, and the pass is retried.
+        fail_read(&h, 3);
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(applies(&h), 1);
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(applies(&h), 2, "a failed target must be retried");
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(applies(&h), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kubernetes_requests_are_bounded() {
+        use crate::targets::tests::{assert_gives_up, silent_server};
+        let url = format!("http://{}", silent_server().await);
+        let config = kube::Config::new(url.parse().unwrap());
+        let client = crate::discovery::request_client(config).unwrap();
+        assert_gives_up(client.apiserver_version()).await;
+    }
+
+    #[tokio::test]
+    async fn dhcp_config_edits_reach_the_router_once() {
+        let mut h = harness().await;
+        h.reservations.apply_watcher_event(&Event::InitDone);
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("aa")));
+        let dhcp_config = |lease_time: u32, org: Option<&str>| {
+            let spec = serde_json::from_value(json!({
+                "org": org, "range_start": "192.168.2.110", "range_end": "192.168.2.245",
+                "gateway": "192.168.2.254", "dns_servers": ["192.168.2.254"],
+                "lease_time": lease_time, "reserved_ranges": [],
+            }))
+            .unwrap();
+            Event::Apply(DhcpConfig::new("lan", spec))
+        };
+        h.fake.lock().unwrap().range = Some(json!({
+            "uuid": "r1", "start_addr": "192.168.2.110", "end_addr": "192.168.2.245",
+            "lease_time": "86400", "domain": "hr-home.xyz", "description": "[fleet-dns:dhcp-range]",
+        }));
+        let set_calls = |h: &Harness| h.fake.lock().unwrap().set_range_calls;
+
+        h.dhcp_configs
+            .apply_watcher_event(&dhcp_config(86400, None));
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 0, "an identical range must not be rewritten");
+
+        // A rejected value is a failure, which the next pass retries.
+        h.dhcp_configs.apply_watcher_event(&dhcp_config(7200, None));
+        h.fake.lock().unwrap().reject_range = true;
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 1, "lease_time edit ignored");
+        h.fake.lock().unwrap().reject_range = false;
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 2, "rejected edit forgotten");
+        assert_eq!(
+            h.fake.lock().unwrap().range.as_ref().unwrap()["lease_time"],
+            "7200"
+        );
+
+        // The target runs again for another edit, and finds nothing to write.
+        h.reservations
+            .apply_watcher_event(&Event::Apply(reservation("bb")));
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 2);
+
+        // An unknown organization must not advertise the default zone instead.
+        h.dhcp_configs
+            .apply_watcher_event(&dhcp_config(3600, Some("unknown")));
+        h.reconciler.run_once().await.unwrap();
+        assert_eq!(set_calls(&h), 2);
+    }
+
+    /// Edits that leave every DNS record unchanged must still reach their
+    /// target. On 2026-10-29 and 2026-12-24 a new `spec.mac` was in the store
+    /// but every pass returned early because the *DNS* diff was empty; only a
+    /// restart (empty cache, so everything differs) applied it.
+    #[tokio::test]
+    async fn spec_edits_without_a_dns_change_are_applied() {
+        let Harness {
+            fake,
+            reconciler,
+            mut reservations,
+            mut policies,
+            mut orgs,
+            ..
+        } = harness().await;
+        reservations.apply_watcher_event(&Event::InitDone);
+        reservations.apply_watcher_event(&Event::Apply(reservation("aa")));
+
+        reconciler.run_once().await.unwrap();
+        reconciler.run_once().await.unwrap();
+        assert_eq!(fake.lock().unwrap().set_host_calls, 0);
+        assert_eq!(
+            fake.lock().unwrap().configmap_applies,
+            1,
+            "a pass with nothing to do must not touch the targets"
+        );
+
+        // A failed write is retried by the next pass, not forgotten.
+        reservations.apply_watcher_event(&Event::Apply(reservation("bb")));
+        fake.lock().unwrap().fail_set_host = true;
+        reconciler.run_once().await.unwrap();
+        assert_eq!(fake.lock().unwrap().set_host_calls, 1, "MAC edit ignored");
+        fake.lock().unwrap().fail_set_host = false;
+        reconciler.run_once().await.unwrap();
+        assert_eq!(fake.lock().unwrap().router_mac, "bb");
+
+        let applies = fake.lock().unwrap().configmap_applies;
+        policies.apply_watcher_event(&Event::Apply(policy("log")));
+        reconciler.run_once().await.unwrap();
+        assert_eq!(
+            fake.lock().unwrap().configmap_applies,
+            applies + 1,
+            "CoreDnsPolicy edit ignored"
+        );
+
+        // An organization that cannot be resolved (here: no Zitadel) defers the
+        // edit, because its reservations are missing from the desired leases.
+        let spec: OrganizationSpec = serde_json::from_value(json!({"zone": "x.test"})).unwrap();
+        let org = Organization::new("x", spec);
+        orgs.apply_watcher_event(&Event::Apply(org.clone()));
+        reservations.apply_watcher_event(&Event::Apply(reservation("cc")));
+        reconciler.run_once().await.unwrap();
+        assert_eq!(fake.lock().unwrap().router_mac, "bb");
+        orgs.apply_watcher_event(&Event::Delete(org));
+        reconciler.run_once().await.unwrap();
+        assert_eq!(fake.lock().unwrap().router_mac, "cc");
     }
 }

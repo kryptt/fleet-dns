@@ -83,10 +83,11 @@ fleet_crd! {
     /// Last address in the dynamic DHCP range.
     pub range_end: String,
 
-    /// Default gateway advertised to clients.
+    /// Default gateway of the scope. Informational: not written to the router,
+    /// whose DHCP ranges have no such field (it would be a DHCP option).
     pub gateway: String,
 
-    /// DNS servers advertised to clients.
+    /// DNS servers of the scope. Informational, like `gateway`.
     pub dns_servers: Vec<String>,
 
     /// Lease duration in seconds. Uses server default when absent.

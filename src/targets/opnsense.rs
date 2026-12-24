@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::time::Duration;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::ReconcileStats;
-use crate::config::UnresolvedZones;
+use crate::config::{DeleteGuard, UnresolvedZones};
 use crate::crd::DhcpConfigSpec;
 use crate::error::Error;
 use crate::state::{DnsEntry, Protocol, WanExpose};
@@ -309,6 +310,13 @@ pub struct DnsmasqRange {
     pub start_addr: String,
     pub end_addr: String,
     pub description: String,
+    /// Seconds. `None` when the router's answer lacks the field; it is then
+    /// not compared, so that it cannot cause a write on every pass.
+    #[serde(default)]
+    pub lease_time: Option<String>,
+    /// `None` as for `lease_time`.
+    #[serde(default)]
+    pub domain: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -331,6 +339,21 @@ pub struct DnsmasqRangeSpec<'a> {
 }
 
 impl DnsmasqRangeSpec<'_> {
+    /// Whether the router already holds every field read back from it.
+    /// `interface` is a constant and is not compared.
+    fn matches(&self, live: &DnsmasqRange) -> bool {
+        live.start_addr == self.start
+            && live.end_addr == self.end
+            && live
+                .lease_time
+                .as_deref()
+                .is_none_or(|l| l == self.lease_time)
+            && live
+                .domain
+                .as_deref()
+                .is_none_or(|d| d.eq_ignore_ascii_case(self.zone))
+    }
+
     /// Build the OPNsense request body for this range.
     fn payload(&self) -> DnsmasqRangePayload {
         DnsmasqRangePayload {
@@ -696,7 +719,8 @@ impl OpnSenseClient {
     /// Create a client with HTTP Basic Auth and TLS verification disabled
     /// (OPNsense typically uses a self-signed certificate).
     pub fn new(base_url: &str, api_key: &str, api_secret: &str) -> Result<Self, Error> {
-        let client = Client::builder()
+        // Long, because `reconfigure` answers only after the daemon restarted.
+        let client = super::http_client_builder(Duration::from_secs(120))
             .danger_accept_invalid_certs(true)
             .build()
             .map_err(Error::Reqwest)?;
@@ -1311,9 +1335,16 @@ impl OpnSenseClient {
     /// Each entry produces a reservation with marker `[fleet-dns:dhcp:{hostname}]`.
     /// A bare hostname is qualified into the zone carried on the entry, which
     /// comes from the reservation's organization.
+    ///
+    /// A lease is an orphan only when no DhcpReservation declares its hostname:
+    /// `declared` also names the ones left out of `reservations` this pass
+    /// (organization not resolved, unparseable IP). When `guard` refuses the
+    /// number of orphans, nothing is written.
     pub async fn reconcile_dnsmasq_hosts(
         &self,
         reservations: &[DhcpHostEntry],
+        declared: &HashSet<&str>,
+        guard: &DeleteGuard,
         dry_run: bool,
     ) -> Result<ReconcileStats, Error> {
         let existing = self.search_dnsmasq_hosts().await?;
@@ -1325,13 +1356,22 @@ impl OpnSenseClient {
             .filter_map(|h| extract_dhcp_hostname(&h.descr).map(|name| (name, h)))
             .collect();
 
-        let mut accounted: HashSet<&str> = HashSet::with_capacity(reservations.len());
+        let orphans: Vec<(&str, &DnsmasqHost)> = existing
+            .iter()
+            .filter_map(|h| extract_dhcp_hostname(&h.descr).map(|name| (name, h)))
+            .filter(|(name, _)| !declared.contains(name))
+            .collect();
+        guard
+            .check(orphans.len(), existing_by_hostname.len())
+            .map_err(|refused| {
+                Error::Policy(format!(
+                    "DHCP leases: {refused}; set ALLOW_MASS_DELETE=true to override"
+                ))
+            })?;
 
         for entry in reservations {
             let marker = dnsmasq_host_marker(&entry.hostname);
             let (host, domain) = dhcp_host_domain(&entry.hostname, &entry.zone);
-
-            accounted.insert(&entry.hostname);
 
             match existing_by_hostname.get(entry.hostname.as_str()) {
                 Some(existing_host) => {
@@ -1397,29 +1437,22 @@ impl OpnSenseClient {
         }
 
         // Delete orphaned DHCP hosts that fleet-dns manages but no longer desires.
-        for host in &existing {
-            let hostname = match extract_dhcp_hostname(&host.descr) {
-                Some(h) => h,
-                None => continue,
-            };
-
-            if !accounted.contains(hostname) {
-                if dry_run {
-                    info!(
-                        hostname = hostname,
-                        uuid = %host.uuid,
-                        "[dry-run] would delete orphaned Dnsmasq DHCP host"
-                    );
-                } else {
-                    self.del_dnsmasq_host(&host.uuid).await?;
-                    info!(
-                        hostname = hostname,
-                        uuid = %host.uuid,
-                        "deleted orphaned Dnsmasq DHCP host"
-                    );
-                }
-                stats.deleted += 1;
+        for (hostname, host) in orphans {
+            if dry_run {
+                info!(
+                    hostname = hostname,
+                    uuid = %host.uuid,
+                    "[dry-run] would delete orphaned Dnsmasq DHCP host"
+                );
+            } else {
+                self.del_dnsmasq_host(&host.uuid).await?;
+                info!(
+                    hostname = hostname,
+                    uuid = %host.uuid,
+                    "deleted orphaned Dnsmasq DHCP host"
+                );
             }
+            stats.deleted += 1;
         }
 
         let mutated = stats.created > 0 || stats.updated > 0 || stats.deleted > 0;
@@ -1457,12 +1490,8 @@ impl OpnSenseClient {
 
     /// Create a new Dnsmasq DHCP range.
     pub async fn add_dnsmasq_range(&self, range: &DnsmasqRangeSpec<'_>) -> Result<(), Error> {
-        self.post_json_ok(
-            "/api/dnsmasq/settings/addRange",
-            &range.payload(),
-            "addRange",
-        )
-        .await
+        self.save_dnsmasq_range("/api/dnsmasq/settings/addRange", range)
+            .await
     }
 
     /// Update an existing Dnsmasq DHCP range by UUID.
@@ -1471,18 +1500,28 @@ impl OpnSenseClient {
         uuid: &str,
         range: &DnsmasqRangeSpec<'_>,
     ) -> Result<(), Error> {
-        self.post_json_ok(
-            &format!("/api/dnsmasq/settings/setRange/{uuid}"),
-            &range.payload(),
-            &format!("setRange({uuid})"),
-        )
-        .await
+        self.save_dnsmasq_range(&format!("/api/dnsmasq/settings/setRange/{uuid}"), range)
+            .await
+    }
+
+    /// OPNsense reports a rejected value as HTTP 200 with `"result":"failed"`.
+    async fn save_dnsmasq_range(
+        &self,
+        path: &str,
+        range: &DnsmasqRangeSpec<'_>,
+    ) -> Result<(), Error> {
+        let reply: serde_json::Value = self.post_json(path, &range.payload(), path).await?;
+        if reply["result"] == "saved" {
+            Ok(())
+        } else {
+            Err(Error::OpnSense(format!("{path} not saved: {reply}")))
+        }
     }
 
     /// Reconcile the Dnsmasq DHCP range to match the desired config.
     ///
     /// Uses marker `[fleet-dns:dhcp-range]` to identify the managed range.
-    /// Creates or updates the range from `config.range_start`/`range_end`.
+    /// Creates or updates the range from `config` and `zone`.
     /// Calls `dnsmasq_reconfigure()` after any mutation.
     pub async fn reconcile_dnsmasq_range(
         &self,
@@ -1515,30 +1554,16 @@ impl OpnSenseClient {
 
         match managed {
             Some(range) => {
-                let start_changed = range.start_addr != config.range_start;
-                let end_changed = range.end_addr != config.range_end;
-
-                if start_changed || end_changed {
+                if range_spec.matches(range) {
+                    debug!("Dnsmasq DHCP range unchanged");
+                } else {
                     if dry_run {
-                        info!(
-                            old_start = %range.start_addr,
-                            old_end = %range.end_addr,
-                            new_start = %config.range_start,
-                            new_end = %config.range_end,
-                            "[dry-run] would update Dnsmasq DHCP range"
-                        );
+                        info!(old = ?range, new = ?range_spec, "[dry-run] would update Dnsmasq DHCP range");
                     } else {
                         self.set_dnsmasq_range(&range.uuid, &range_spec).await?;
-                        info!(
-                            start = %config.range_start,
-                            end = %config.range_end,
-                            uuid = %range.uuid,
-                            "updated Dnsmasq DHCP range"
-                        );
+                        info!(old = ?range, new = ?range_spec, "updated Dnsmasq DHCP range");
                     }
                     stats.updated += 1;
-                } else {
-                    debug!("Dnsmasq DHCP range unchanged");
                 }
             }
             None => {

@@ -82,10 +82,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 4. Create kube client.
-    let kube_client = kube::Client::try_default().await?;
+    let kube_config = kube::Config::infer().await?;
+    let kube_client = kube::Client::try_from(kube_config.clone())?; // watchers
+    let request_client = discovery::request_client(kube_config)?;
 
     // 5. Verify coredns-custom ConfigMap exists.
-    verify_coredns_configmap(kube_client.clone()).await?;
+    verify_coredns_configmap(request_client.clone()).await?;
 
     // 6. Create metrics registry.
     let mut registry = Registry::default();
@@ -166,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(fleet_dns::mail::MailReconciler::new(
                 mail_config,
                 store,
-                kube_client.clone(),
+                request_client.clone(),
                 dry_run,
             ))
         }
@@ -180,19 +182,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reconciler = Arc::new(Reconciler::new(
         config,
-        kube_client,
+        request_client,
         cloudflare,
         opnsense,
         zitadel,
         metrics.clone(),
-        service_store.clone(),
-        pod_store.clone(),
-        ingress_store.clone(),
-        dhcp_config_store.clone(),
-        reservation_store.clone(),
-        policy_store.clone(),
+        service_store,
+        pod_store,
+        ingress_store,
+        dhcp_config_store,
+        reservation_store,
+        policy_store,
         oidc_store,
-        org_store.clone(),
+        org_store,
     ));
 
     // 10. Start HTTP server.
@@ -205,8 +207,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         axum::serve(listener, app).await.ok();
     });
 
-    // 11. Wait for initial store sync (simple heuristic: poll until stores are non-empty).
-    wait_for_sync(&ingress_store, &pod_store, &service_store).await;
+    // Graceful shutdown: SIGTERM from Kubernetes, SIGINT from a local run.
+    // Armed before the wait below, which can last as long as a CRD is missing.
+    let mut shutdown = std::pin::pin!(shutdown_signal());
+
+    // 11. Wait for the initial list of every store. Meanwhile /healthz answers
+    //     (no restart loop) and /readyz does not.
+    let synced = async {
+        reconciler.wait_until_synced().await?;
+        match &mail {
+            Some(mail) => mail.wait_until_synced().await,
+            None => Ok(()),
+        }
+    };
+    tokio::select! {
+        result = synced => result?,
+        _ = &mut shutdown => return Ok(()),
+    }
     ready.store(true, Ordering::Release);
     info!("all reflector stores synced; ready");
 
@@ -230,16 +247,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Trigger first reconcile immediately.
     notify.notify_one();
 
-    // 13. Graceful shutdown: SIGTERM from Kubernetes, SIGINT from a local run.
-    let shutdown = shutdown_signal();
-
     if dry_run {
         info!("running in DRY-RUN mode");
     }
 
     tokio::select! {
         _ = run_reconcile_loop(reconciler.clone(), mail, notify) => {}
-        _ = shutdown => {
+        _ = &mut shutdown => {
             // A change whose activation is still inside the debounce window
             // would die with the process, and the next pod — diffing against
             // the router's already-written records — would never re-trigger
@@ -313,38 +327,6 @@ async fn run_reconcile_loop(
         {
             error!(error = %e, "mail account reconciliation failed");
         }
-    }
-}
-
-/// Wait until at least the ingress and pod stores have received their initial
-/// listing. Services and policies may legitimately be empty.
-async fn wait_for_sync(
-    ingress_store: &kube::runtime::reflector::Store<fleet_dns::traefik::IngressRoute>,
-    pod_store: &kube::runtime::reflector::Store<k8s_openapi::api::core::v1::Pod>,
-    _service_store: &kube::runtime::reflector::Store<k8s_openapi::api::core::v1::Service>,
-) {
-    // The reflector populates the store after the initial LIST completes.
-    // We poll until the pod store has at least one entry (there is always at
-    // least one pod in a running cluster).
-    let mut attempts = 0;
-    loop {
-        let pods_populated = !pod_store.state().is_empty();
-        // IngressRoutes might legitimately be zero if none are deployed yet,
-        // but we wait for pods as a proxy for "the API server is reachable
-        // and the reflector has completed its initial list".
-        if pods_populated {
-            break;
-        }
-        attempts += 1;
-        if attempts % 20 == 0 {
-            warn!(
-                attempts,
-                ingress_count = ingress_store.state().len(),
-                pod_count = pod_store.state().len(),
-                "still waiting for reflector stores to sync"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 

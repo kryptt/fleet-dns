@@ -16,7 +16,7 @@ use crate::config::{Config, OrgBuild, UnresolvedZones};
 use crate::crd::{CoreDnsPolicy, DhcpConfig, DhcpReservation, OidcApplication, Organization};
 use crate::discovery::wait_until_synced;
 use crate::error::Error;
-use crate::metrics::{Metrics, error_label, error_source, target_label};
+use crate::metrics::{ErrorSource, Metrics, error_label, target_label};
 use crate::oidc_state::{OidcAppDesired, build_oidc_desired};
 use crate::state::{
     DirectGrace, DnsEntry, DnsState, build_desired_state, carry_forward_unresolved, diff,
@@ -136,7 +136,7 @@ impl Reconciler {
     fn record_target_result(
         &self,
         target: &str,
-        error_source: &str,
+        error_source: ErrorSource,
         result: &Result<ReconcileStats, Error>,
         include_deleted: bool,
     ) {
@@ -650,7 +650,7 @@ impl Reconciler {
                 self.config.dry_run,
             )
             .await;
-            self.record_target_result("oidc", error_source::ZITADEL, &oidc_result, true);
+            self.record_target_result("oidc", ErrorSource::Zitadel, &oidc_result, true);
         }
 
         // The DNS diff cannot see a spec edit that leaves every record as it
@@ -698,7 +698,7 @@ impl Reconciler {
             all_applied = false;
         }
         self.record_held("nat", &nat_result);
-        self.record_target_result("nat", error_source::OPNSENSE_NAT, &nat_result, true);
+        self.record_target_result("nat", ErrorSource::OpnSenseNat, &nat_result, true);
 
         // -- Unbound (internal, managed-only entries) --
         // Record writes are applied inline; activation (the `reconfigure` that
@@ -714,7 +714,7 @@ impl Reconciler {
         self.record_held("unbound", &unbound_result);
         self.record_target_result(
             "unbound",
-            error_source::OPNSENSE_UNBOUND,
+            ErrorSource::OpnSenseUnbound,
             &unbound_result,
             false,
         );
@@ -741,7 +741,7 @@ impl Reconciler {
                 warn!(error = %e, "CoreDNS reconciliation failed");
                 self.metrics
                     .errors_total
-                    .get_or_create(&error_label(error_source::COREDNS))
+                    .get_or_create(&error_label(ErrorSource::CoreDns))
                     .inc();
             } else {
                 self.metrics
@@ -755,7 +755,7 @@ impl Reconciler {
             all_applied = false;
             self.metrics
                 .errors_total
-                .get_or_create(&error_label(error_source::COREDNS))
+                .get_or_create(&error_label(ErrorSource::CoreDns))
                 .inc();
         }
 
@@ -777,12 +777,7 @@ impl Reconciler {
                     .reconcile(org, &org_entries, wan_ip, self.config.dry_run)
                     .await;
                 all_applied &= cf_result.is_ok();
-                self.record_target_result(
-                    "cloudflare",
-                    error_source::CLOUDFLARE,
-                    &cf_result,
-                    false,
-                );
+                self.record_target_result("cloudflare", ErrorSource::Cloudflare, &cf_result, false);
             }
         }
 
@@ -818,12 +813,7 @@ impl Reconciler {
             self.metrics.mass_delete_refused_total.inc();
         }
         all_applied &= dnsmasq_result.is_ok();
-        self.record_target_result(
-            "dnsmasq",
-            error_source::DNSMASQ_HOSTS,
-            &dnsmasq_result,
-            true,
-        );
+        self.record_target_result("dnsmasq", ErrorSource::DnsmasqHosts, &dnsmasq_result, true);
 
         if let Some(dhcp_config) = dhcp_configs.first() {
             let reservation_ips: Vec<String> =
@@ -861,7 +851,7 @@ impl Reconciler {
                     warn!(error = %e, "Dnsmasq range reconciliation failed");
                     self.metrics
                         .errors_total
-                        .get_or_create(&error_label(error_source::DNSMASQ_RANGE))
+                        .get_or_create(&error_label(ErrorSource::DnsmasqRange))
                         .inc();
                 }
             } else {
@@ -931,7 +921,7 @@ impl Reconciler {
                     warn!(error = %e, "Unbound reconfigure failed; will retry");
                     self.metrics
                         .errors_total
-                        .get_or_create(&error_label(error_source::OPNSENSE_UNBOUND_APPLY))
+                        .get_or_create(&error_label(ErrorSource::OpnSenseUnboundApply))
                         .inc();
                     tokio::time::sleep(APPLY_RETRY_BACKOFF).await;
                 }

@@ -64,8 +64,8 @@ impl Metrics {
         // `increase(fleet_dns_errors_total_total[15m])` (no predecessor sample).
         // Pre-seed every known source at 0 so the series is scraped from
         // startup and the first failure is a real 0 -> 1 delta.
-        for source in ERROR_SOURCES {
-            let _ = errors_total.get_or_create(&error_label(source));
+        for source in ErrorSource::ALL {
+            let _ = errors_total.get_or_create(&error_label(*source));
         }
 
         let records_managed = Family::<Labels, Gauge>::default();
@@ -179,63 +179,75 @@ pub fn target_label(target: &str) -> Labels {
 }
 
 /// Build a label set with a single `source` key (for error categorisation).
+///
+/// Takes an [`ErrorSource`] rather than a `&str` so that every `errors_total`
+/// series the binary can create is one the seeded table declares — a bare
+/// string literal does not compile here.
 #[must_use]
-pub fn error_label(source: &str) -> Labels {
-    vec![("source".to_owned(), source.to_owned())]
+pub fn error_label(source: ErrorSource) -> Labels {
+    vec![("source".to_owned(), source.label().to_owned())]
 }
 
-/// Every `source=` label `fleet_dns_errors_total_total` can be incremented
-/// with.
+/// Declare the closed set of `source=` labels for `fleet_dns_errors_total_total`.
 ///
-/// `errors_total` is a [`Family`]: a label set is only exposed once it has been
-/// touched, and a counter first touched by a failure starts at 1 — so a source
-/// that is not pre-seeded here is invisible to
-/// `increase(fleet_dns_errors_total_total[15m])` until its *second* failure
-/// after a restart. [`Metrics::new`] instantiates every source in this list at
-/// 0.
-///
-/// Emit through these constants (`error_label(error_source::REQWEST)`), never a
-/// bare string literal: a literal that is not in this module compiles, but the
-/// series it creates is not seeded.
-pub mod error_source {
+/// The enum variants, their label strings and [`ErrorSource::ALL`] all come out
+/// of the one list below, so they cannot drift apart: a source that is added,
+/// renamed or dropped is at the same time a variant, a label, an element of the
+/// seeded set, and (via the exhaustive `match` in `Error::metric_label`) a
+/// compile-time obligation on every `Error` arm.
+macro_rules! error_sources {
+    ($( $(#[$doc:meta])* $variant:ident => $label:literal ),+ $(,)?) => {
+        /// Every `source=` label `fleet_dns_errors_total_total` can be
+        /// incremented with.
+        ///
+        /// `errors_total` is a [`Family`]: a label set is only exposed once it
+        /// has been touched, and a counter first touched by a failure starts at
+        /// 1 — so a source that is not pre-seeded is invisible to
+        /// `increase(fleet_dns_errors_total_total[15m])` until its *second*
+        /// failure after a restart. [`Metrics::new`] instantiates every element
+        /// of [`ErrorSource::ALL`] at 0, and [`error_label`] accepts nothing
+        /// else, so "emitted but not seeded" is not expressible.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum ErrorSource {
+            $( $(#[$doc])* $variant, )+
+        }
+
+        impl ErrorSource {
+            /// Every source, in declaration order — the set [`Metrics::new`]
+            /// seeds.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            /// The `source=` label value for this source.
+            #[must_use]
+            pub const fn label(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $label, )+
+                }
+            }
+        }
+    };
+}
+
+error_sources! {
     /// Pass-level failures, from `Error::metric_label`.
-    pub const KUBE: &str = "kube";
-    pub const REQWEST: &str = "reqwest";
-    pub const SERDE_JSON: &str = "serde_json";
-    pub const CONFIG: &str = "config";
-    pub const OPNSENSE: &str = "opnsense";
-    pub const CLOUDFLARE: &str = "cloudflare";
-    pub const ZITADEL: &str = "zitadel";
-    pub const MAIL: &str = "mail";
-    pub const POLICY: &str = "policy";
+    Kube => "kube",
+    Reqwest => "reqwest",
+    SerdeJson => "serde_json",
+    Config => "config",
+    OpnSense => "opnsense",
+    Cloudflare => "cloudflare",
+    Zitadel => "zitadel",
+    Mail => "mail",
+    Policy => "policy",
     /// Per-target outcomes, from `Reconciler::record_target_result`.
-    pub const OPNSENSE_NAT: &str = "opnsense_nat";
-    pub const OPNSENSE_UNBOUND: &str = "opnsense_unbound";
-    pub const DNSMASQ_HOSTS: &str = "dnsmasq_hosts";
+    OpnSenseNat => "opnsense_nat",
+    OpnSenseUnbound => "opnsense_unbound",
+    DnsmasqHosts => "dnsmasq_hosts",
     /// Per-step outcomes recorded directly in the reconciler.
-    pub const COREDNS: &str = "coredns";
-    pub const DNSMASQ_RANGE: &str = "dnsmasq_range";
-    pub const OPNSENSE_UNBOUND_APPLY: &str = "opnsense_unbound_apply";
+    CoreDns => "coredns",
+    DnsmasqRange => "dnsmasq_range",
+    OpnSenseUnboundApply => "opnsense_unbound_apply",
 }
-
-/// Every source in [`error_source`], seeded at 0 by [`Metrics::new`].
-pub const ERROR_SOURCES: &[&str] = &[
-    error_source::CLOUDFLARE,
-    error_source::CONFIG,
-    error_source::COREDNS,
-    error_source::DNSMASQ_HOSTS,
-    error_source::DNSMASQ_RANGE,
-    error_source::KUBE,
-    error_source::MAIL,
-    error_source::OPNSENSE,
-    error_source::OPNSENSE_NAT,
-    error_source::OPNSENSE_UNBOUND,
-    error_source::OPNSENSE_UNBOUND_APPLY,
-    error_source::POLICY,
-    error_source::REQWEST,
-    error_source::SERDE_JSON,
-    error_source::ZITADEL,
-];
 
 #[cfg(test)]
 mod tests {
@@ -271,7 +283,7 @@ mod tests {
 
     #[test]
     fn error_label_format() {
-        let labels = error_label("opnsense");
+        let labels = error_label(ErrorSource::OpnSense);
         assert_eq!(
             labels.len(),
             1,
@@ -297,6 +309,20 @@ mod tests {
         buf
     }
 
+    /// The `source=` values of every `fleet_dns_errors_total_total` series in an
+    /// encoded scrape, sorted.
+    fn scraped_error_sources(text: &str) -> Vec<String> {
+        const PREFIX: &str = "fleet_dns_errors_total_total{source=\"";
+        let mut found: Vec<String> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(PREFIX))
+            .filter_map(|rest| rest.split('"').next())
+            .map(str::to_owned)
+            .collect();
+        found.sort();
+        found
+    }
+
     /// A fresh process scrapes every known `source=` at 0, so the rule's
     /// `increase(fleet_dns_errors_total_total[15m])` has a predecessor sample
     /// to diff against on the first failure.
@@ -305,10 +331,32 @@ mod tests {
         let (registry, _metrics) = test_registry_and_metrics();
         let text = encode(&registry);
 
-        for source in ERROR_SOURCES {
-            let series = format!("fleet_dns_errors_total_total{{source=\"{source}\"}} 0\n");
+        for source in ErrorSource::ALL {
+            let label = source.label();
+            let series = format!("fleet_dns_errors_total_total{{source=\"{label}\"}} 0\n");
             assert!(text.contains(&series), "no seeded series: {series}\n{text}");
         }
+    }
+
+    /// The seeded set is the declared table and nothing else: a source dropped
+    /// from `ErrorSource::ALL` (or from the seeding loop) fails here even
+    /// before anyone emits it.
+    #[test]
+    fn seeded_series_are_exactly_the_declared_table() {
+        let (registry, _metrics) = test_registry_and_metrics();
+        let text = encode(&registry);
+
+        let mut declared: Vec<String> = ErrorSource::ALL
+            .iter()
+            .map(|source| source.label().to_owned())
+            .collect();
+        declared.sort();
+
+        assert_eq!(
+            scraped_error_sources(&text),
+            declared,
+            "seeded source= series drifted from ErrorSource::ALL\n{text}"
+        );
     }
 
     /// The first failure after a restart is 0 -> 1, not an unseen 1.
@@ -317,7 +365,7 @@ mod tests {
         let (registry, metrics) = test_registry_and_metrics();
         metrics
             .errors_total
-            .get_or_create(&error_label(error_source::REQWEST))
+            .get_or_create(&error_label(ErrorSource::Reqwest))
             .inc();
 
         let text = encode(&registry);
@@ -328,8 +376,12 @@ mod tests {
     #[test]
     fn error_sources_are_unique() {
         let mut seen = std::collections::HashSet::new();
-        for source in ERROR_SOURCES {
-            assert!(seen.insert(*source), "duplicate error source {source}");
+        for source in ErrorSource::ALL {
+            assert!(
+                seen.insert(source.label()),
+                "duplicate error source label {}",
+                source.label()
+            );
         }
     }
 }

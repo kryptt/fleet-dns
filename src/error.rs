@@ -31,23 +31,25 @@ pub enum Error {
 }
 
 impl Error {
-    /// Short label suitable for Prometheus metric labels.
+    /// The `source=` label for this error, as one of the sources
+    /// [`crate::metrics::ErrorSource`] declares and [`crate::metrics::Metrics::new`]
+    /// seeds at 0.
     ///
-    /// Every arm must return one of [`crate::metrics::error_source`]'s
-    /// constants: those are the `source=` series seeded at 0 at startup.
+    /// Returning the enum (not a `&str`) makes a new variant a compile error
+    /// until it names a seeded source.
     #[must_use]
-    pub fn metric_label(&self) -> &str {
-        use crate::metrics::error_source as src;
+    pub fn metric_label(&self) -> crate::metrics::ErrorSource {
+        use crate::metrics::ErrorSource as Src;
         match self {
-            Error::Kube(_) => src::KUBE,
-            Error::Reqwest(_) => src::REQWEST,
-            Error::SerdeJson(_) => src::SERDE_JSON,
-            Error::Config(_) => src::CONFIG,
-            Error::OpnSense(_) => src::OPNSENSE,
-            Error::Cloudflare(_) => src::CLOUDFLARE,
-            Error::Zitadel(_) => src::ZITADEL,
-            Error::Mail(_) => src::MAIL,
-            Error::Policy(_) => src::POLICY,
+            Error::Kube(_) => Src::Kube,
+            Error::Reqwest(_) => Src::Reqwest,
+            Error::SerdeJson(_) => Src::SerdeJson,
+            Error::Config(_) => Src::Config,
+            Error::OpnSense(_) => Src::OpnSense,
+            Error::Cloudflare(_) => Src::Cloudflare,
+            Error::Zitadel(_) => Src::Zitadel,
+            Error::Mail(_) => Src::Mail,
+            Error::Policy(_) => Src::Policy,
         }
     }
 }

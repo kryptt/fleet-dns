@@ -58,6 +58,16 @@ impl Metrics {
             errors_total.clone(),
         );
 
+        // `errors_total` is a `Family`: a label set is only exposed once it has
+        // been touched, and the counter created by the first failure starts at
+        // 1. That made the first failure after every process start invisible to
+        // `increase(fleet_dns_errors_total_total[15m])` (no predecessor sample).
+        // Pre-seed every known source at 0 so the series is scraped from
+        // startup and the first failure is a real 0 -> 1 delta.
+        for source in ERROR_SOURCES {
+            let _ = errors_total.get_or_create(&error_label(source));
+        }
+
         let records_managed = Family::<Labels, Gauge>::default();
         sub.register(
             "records_managed",
@@ -174,6 +184,59 @@ pub fn error_label(source: &str) -> Labels {
     vec![("source".to_owned(), source.to_owned())]
 }
 
+/// Every `source=` label `fleet_dns_errors_total_total` can be incremented
+/// with.
+///
+/// `errors_total` is a [`Family`]: a label set is only exposed once it has been
+/// touched, and a counter first touched by a failure starts at 1 — so a source
+/// that is not pre-seeded here is invisible to
+/// `increase(fleet_dns_errors_total_total[15m])` until its *second* failure
+/// after a restart. [`Metrics::new`] instantiates every source in this list at
+/// 0.
+///
+/// Emit through these constants (`error_label(error_source::REQWEST)`), never a
+/// bare string literal: a literal that is not in this module compiles, but the
+/// series it creates is not seeded.
+pub mod error_source {
+    /// Pass-level failures, from `Error::metric_label`.
+    pub const KUBE: &str = "kube";
+    pub const REQWEST: &str = "reqwest";
+    pub const SERDE_JSON: &str = "serde_json";
+    pub const CONFIG: &str = "config";
+    pub const OPNSENSE: &str = "opnsense";
+    pub const CLOUDFLARE: &str = "cloudflare";
+    pub const ZITADEL: &str = "zitadel";
+    pub const MAIL: &str = "mail";
+    pub const POLICY: &str = "policy";
+    /// Per-target outcomes, from `Reconciler::record_target_result`.
+    pub const OPNSENSE_NAT: &str = "opnsense_nat";
+    pub const OPNSENSE_UNBOUND: &str = "opnsense_unbound";
+    pub const DNSMASQ_HOSTS: &str = "dnsmasq_hosts";
+    /// Per-step outcomes recorded directly in the reconciler.
+    pub const COREDNS: &str = "coredns";
+    pub const DNSMASQ_RANGE: &str = "dnsmasq_range";
+    pub const OPNSENSE_UNBOUND_APPLY: &str = "opnsense_unbound_apply";
+}
+
+/// Every source in [`error_source`], seeded at 0 by [`Metrics::new`].
+pub const ERROR_SOURCES: &[&str] = &[
+    error_source::CLOUDFLARE,
+    error_source::CONFIG,
+    error_source::COREDNS,
+    error_source::DNSMASQ_HOSTS,
+    error_source::DNSMASQ_RANGE,
+    error_source::KUBE,
+    error_source::MAIL,
+    error_source::OPNSENSE,
+    error_source::OPNSENSE_NAT,
+    error_source::OPNSENSE_UNBOUND,
+    error_source::OPNSENSE_UNBOUND_APPLY,
+    error_source::POLICY,
+    error_source::REQWEST,
+    error_source::SERDE_JSON,
+    error_source::ZITADEL,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +289,47 @@ mod tests {
         prometheus_client::encoding::text::encode(&mut buf, &registry).unwrap();
 
         assert!(buf.contains("fleet_dns_reconciliations_total"));
+    }
+
+    fn encode(registry: &Registry) -> String {
+        let mut buf = String::new();
+        prometheus_client::encoding::text::encode(&mut buf, registry).unwrap();
+        buf
+    }
+
+    /// A fresh process scrapes every known `source=` at 0, so the rule's
+    /// `increase(fleet_dns_errors_total_total[15m])` has a predecessor sample
+    /// to diff against on the first failure.
+    #[test]
+    fn every_error_source_is_scraped_at_zero_from_start() {
+        let (registry, _metrics) = test_registry_and_metrics();
+        let text = encode(&registry);
+
+        for source in ERROR_SOURCES {
+            let series = format!("fleet_dns_errors_total_total{{source=\"{source}\"}} 0\n");
+            assert!(text.contains(&series), "no seeded series: {series}\n{text}");
+        }
+    }
+
+    /// The first failure after a restart is 0 -> 1, not an unseen 1.
+    #[test]
+    fn first_error_after_start_is_a_visible_increment() {
+        let (registry, metrics) = test_registry_and_metrics();
+        metrics
+            .errors_total
+            .get_or_create(&error_label(error_source::REQWEST))
+            .inc();
+
+        let text = encode(&registry);
+        assert!(text.contains("fleet_dns_errors_total_total{source=\"reqwest\"} 1\n"));
+        assert!(text.contains("fleet_dns_errors_total_total{source=\"zitadel\"} 0\n"));
+    }
+
+    #[test]
+    fn error_sources_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for source in ERROR_SOURCES {
+            assert!(seen.insert(*source), "duplicate error source {source}");
+        }
     }
 }

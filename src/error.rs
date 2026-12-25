@@ -32,18 +32,22 @@ pub enum Error {
 
 impl Error {
     /// Short label suitable for Prometheus metric labels.
+    ///
+    /// Every arm must return one of [`crate::metrics::error_source`]'s
+    /// constants: those are the `source=` series seeded at 0 at startup.
     #[must_use]
     pub fn metric_label(&self) -> &str {
+        use crate::metrics::error_source as src;
         match self {
-            Error::Kube(_) => "kube",
-            Error::Reqwest(_) => "reqwest",
-            Error::SerdeJson(_) => "serde_json",
-            Error::Config(_) => "config",
-            Error::OpnSense(_) => "opnsense",
-            Error::Cloudflare(_) => "cloudflare",
-            Error::Zitadel(_) => "zitadel",
-            Error::Mail(_) => "mail",
-            Error::Policy(_) => "policy",
+            Error::Kube(_) => src::KUBE,
+            Error::Reqwest(_) => src::REQWEST,
+            Error::SerdeJson(_) => src::SERDE_JSON,
+            Error::Config(_) => src::CONFIG,
+            Error::OpnSense(_) => src::OPNSENSE,
+            Error::Cloudflare(_) => src::CLOUDFLARE,
+            Error::Zitadel(_) => src::ZITADEL,
+            Error::Mail(_) => src::MAIL,
+            Error::Policy(_) => src::POLICY,
         }
     }
 }
